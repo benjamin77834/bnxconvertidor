@@ -212,3 +212,19 @@ def test_cadena_modelo_inexistente(tmp_path):
     _, _, _, pkg = _build(tmp_path, _fuentes())
     r, _l = _run(pkg, ["--cadena", "zzz", "--settings", s, "--env", ENV], tmp_path)
     assert r.returncode != 0 and "no hay jobs del modelo" in (r.stdout + r.stderr)
+def test_rutas_fuera_de_working_path_no_se_tocan(tmp_path):
+    s, root = _settings(tmp_path)
+    sc = os.path.join(s, "m1", "score.json")
+    d = json.load(open(sc))
+    d[ENV].update({"output_path": "m1/hist/{}/", "datapull_path": "m1/otro/{}/", "pivot_path": "m1/ext/{}/pivot/pop/"})
+    json.dump(d, open(sc, "w"))
+    _poblar(root)
+    for sub in ("hist", "otro", "ext"):
+        os.makedirs(os.path.join(root, "m1", sub, COHORT))
+        open(os.path.join(root, "m1", sub, COHORT, "part-0.parquet"), "w").write("x")
+    plan = bg.plan_limpieza(s, ENV, "m1", COHORT)
+    assert plan["dirs"] == [root + "m1/wp/202208"]
+    bg.Limpieza().antes_de(s, ENV, "m1", "pivot", COHORT, sello="20240101_101010")
+    for sub in ("hist", "otro", "ext"):
+        assert _hay(root, "m1", sub, COHORT, "part-0.parquet")
+    assert not _hay(root, "m1", "wp", "202208")

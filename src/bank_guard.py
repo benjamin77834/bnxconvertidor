@@ -309,7 +309,7 @@ def verificar_vintage(settings_dir, env, model, job, cohort, fid, leer, main_py=
 # ---------------------------------------------------------------- limpieza por cohort (mover, no borrar)
 class LimpiezaError(Exception):
     """No se pudo respaldar la carpeta del cohort: el job NO debe correr sobre datos viejos."""
-_CLAVES_RUTA = ("working_path", "datapull_path", "pivot_path", "output_path")
+_CLAVES_RUTA = ("working_path", "datapull_path", "pivot_path")
 def _corte_cohort(plantilla):
     """Texto hasta el segmento '{}' (completo) de una ruta plantilla, o None si no hay ese segmento."""
     segs = plantilla.split("/")
@@ -329,7 +329,7 @@ def plan_limpieza(settings_dir, env, model, cohort):
     jobs = _leer_json(os.path.join(settings_dir, "jobs.json")) or {}
     root = (jobs.get(env) or {}).get("general_root")
     mdir = os.path.join(settings_dir, model or "")
-    dirs, conservar = [], []
+    dirs, conservar, pivotes = [], [], []
     def _agregar(d):
         d = d.rstrip("/")
         if d and d not in dirs:
@@ -345,14 +345,11 @@ def plan_limpieza(settings_dir, env, model, cohort):
             wp = cfg.get("working_path")
             if isinstance(wp, str) and wp.startswith("/") and "{}" not in wp:
                 _agregar(wp.rstrip("/") + "/" + c)
-            for k in ("pivot_path", "working_path"):
-                v = cfg.get(k)
-                if isinstance(v, str) and v.startswith("/") and "{}" in v:
-                    pref, resto = _corte_cohort(v)
-                    if pref:
-                        _agregar(pref.replace("{}", c))
-                        if k == "pivot_path" and resto and resto[0] not in conservar:
-                            conservar.append(resto[0])
+            elif isinstance(wp, str) and wp.startswith("/") and _corte_cohort(wp)[0]:
+                _agregar(_corte_cohort(wp)[0].replace("{}", c))
+            v = cfg.get("pivot_path")
+            if isinstance(v, str) and v.startswith("/") and _corte_cohort(v)[0]:
+                pivotes.append(_corte_cohort(v) + (True,))
             continue
         cfg = data.get(env) or {}
         if not isinstance(cfg, dict) or not isinstance(root, str):
@@ -364,9 +361,21 @@ def plan_limpieza(settings_dir, env, model, cohort):
             pref, resto = _corte_cohort(v)
             if not pref:
                 continue
-            _agregar(root + pref.replace("{}", c))
-            if (k == "pivot_path" or (k == "working_path" and f[:-5] in _PIVOTES)) and resto and resto[0] not in conservar:
-                conservar.append(resto[0])
+            ruta = root + pref.replace("{}", c)
+            if k == "working_path":
+                _agregar(ruta)
+                if f[:-5] in _PIVOTES and resto:
+                    pivotes.append((pref, resto, False, ruta))
+            elif k == "pivot_path":
+                pivotes.append((pref, resto, False, ruta))
+    # Solo se mueve lo que cuelga de working_path/<cohort>. datapull_path/pivot_path/output_path fuera de
+    # working_path (tablas finales, historicos) nunca se tocan; pivot_path solo sirve para saber que
+    # subcarpeta del pivote conservar cuando datapull es el primer job.
+    for item in pivotes:
+        pref, resto = item[0], item[1]
+        ruta = (item[3] if len(item) > 3 else pref.replace("{}", c)).rstrip("/")
+        if ruta in dirs and resto and resto[0] not in conservar:
+            conservar.append(resto[0])
     if not dirs:
         return None
     return {"dirs": dirs, "conservar": conservar}
