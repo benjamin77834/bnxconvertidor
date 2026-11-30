@@ -136,9 +136,9 @@ def rutas_previas(settings_dir, env, model, job, cohort):
     pv = cfg.get("pivot_path")
     return {
         "root": root,
-        "base": root + dp.format(cohort),
+        "base": (root + dp.format(cohort)).rstrip("/"),
         "pivote": (root + pv.format(cohort)) if isinstance(pv, str) and "{}" in pv else None,
-        "previas": [(f, root + dp.format(cohort) + "/%s/%s" % (f, SUBCARPETA)) for f in fuentes],
+        "previas": [(f, (root + dp.format(cohort)).rstrip("/") + "/%s/%s" % (f, SUBCARPETA)) for f in fuentes],
         "dp": dp, "root_cfg": root, "fuentes": list(fuentes)}
 
 
@@ -300,6 +300,8 @@ def verificar_vintage(settings_dir, env, model, job, cohort, fid, leer, main_py=
     for fuente, ruta, v in malas:
         L.append("  %-8s %s" % (fuente, ruta))
         L.append("           vintage: %s" % _fmt_set(v))
+    L.append("  Ojo: la carpeta del cohort (%s) y el campo vintage (columna dentro del parquet) son cosas distintas;" % cohort)
+    L.append("  aqui se comparan los VALORES de la columna vintage, no la fecha de la ruta.")
     L.append("  Causa probable: salidas de corridas anteriores (de otro pivote) en la carpeta del cohort.")
     L.append("  Solucion: correr la cadena completa de nuevo para ese cohort (respalda y regenera todo):")
     L.append("    python %s --cadena %s %s" % (main_py, model, args))
@@ -473,7 +475,7 @@ class Limpieza:
         if not real or not primero or self.tipo(job) is None:
             return None
         if os.environ.get(VAR_NO_LIMPIAR) == "1":
-            return "[limpieza] desactivada (%s=1): no se respalda nada de %s/%s." % (VAR_NO_LIMPIAR, model, cohort)
+            return "[limpieza] desactivada (%s=1): no se respalda nada del cohort %s de %s." % (VAR_NO_LIMPIAR, cohort, model)
         plan = plan_limpieza(settings_dir, env, model, cohort)
         if not plan:
             return ("[limpieza] AVISO: no se pudo derivar la carpeta del cohort %s desde los settings de %s "

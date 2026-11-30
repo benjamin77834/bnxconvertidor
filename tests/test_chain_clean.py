@@ -144,6 +144,28 @@ def test_vintage_distinto_se_detiene_con_ambos_conjuntos(tmp_path):
     assert "NO SE EJECUTA score" in msg and "2022-08-01" in msg and "2022-08-31" in msg
     assert "fa" in msg and "--cadena m1 --settings %s --env uat --cohort 202208 --fid f1" % s in msg
     assert "fb/vector_assembler" not in msg                                             # la que coincide no se lista
+def test_vintage_compara_valores_del_campo_no_la_carpeta(tmp_path):
+    s, root = _settings(tmp_path)
+    leidas = []
+    def leer(ruta):
+        leidas.append(ruta)
+        return {"2022-08-01"} if ruta.rstrip("/").endswith("pivot/pop") else {"2022-08-31"}
+    msg, _ = bg.verificar_vintage(s, ENV, "m1", "score", COHORT, "f1", leer)
+    assert "NO SE EJECUTA score" in msg and "{2022-08-01}" in msg and "{2022-08-31}" in msg
+    assert "carpeta del cohort (202208) y el campo vintage" in msg and "VALORES" in msg
+    # la carpeta es 202208 y el campo vintage es otra fecha: con valores iguales pasa aunque no se parezcan a la carpeta
+    v = {"2022-08-31"}
+    assert bg.verificar_vintage(s, ENV, "m1", "score", COHORT, "f1", lambda r: v) == (None, [])
+    assert all(COHORT in r for r in leidas)
+def test_limpieza_se_decide_por_la_carpeta_no_por_el_vintage(tmp_path, monkeypatch):
+    s, root = _settings(tmp_path)
+    _poblar(root)
+    llamado = []
+    monkeypatch.setattr(bg, "verificar_vintage", lambda *a, **k: llamado.append(a) or (None, []))
+    bg.Limpieza().antes_de(s, ENV, "m1", "pivot", COHORT, sello="20240101_101010")
+    assert not llamado
+    assert _respaldos(root) == ["202208_respaldo_20240101_101010"]
+    assert _hay(root, "m1", "wp", "202207", "pivot_prepared")
 def test_vintage_igual_pasa(tmp_path):
     s, _ = _settings(tmp_path)
     v = {"2022-07-31"}
