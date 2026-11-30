@@ -45,6 +45,31 @@ def escribir_log(texto, ruta=None):
         pass
 
 
+# ---------------------------------------------------------------- hdfs CLI (ruido de la JVM)
+_RUIDO_JVM = ("Picked up JAVA_TOOL_OPTIONS", "Picked up _JAVA_OPTIONS", "Picked up JDK_JAVA_OPTIONS",
+              "NOTE: Picked up")
+_RUIDO_WARN = ("WARN util.NativeCodeLoader", "WARN NativeCodeLoader")
+_VARS_JVM = ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")
+def _sin_ruido(txt):
+    """Quita las lineas que la JVM/hdfs imprimen siempre (Picked up JAVA_TOOL_OPTIONS..., WARN NativeCodeLoader)."""
+    out = []
+    for ln in (txt or "").splitlines():
+        t = ln.strip()
+        if t.startswith(_RUIDO_JVM) or (t.startswith(_RUIDO_WARN) or ("WARN" in t[:40] and "NativeCodeLoader" in t)):
+            continue
+        out.append(ln)
+    return "\n".join(out)
+def _correr_hdfs(args, timeout):
+    """hdfs dfs <args> sin variables JAVA_* de la JVM (son para Spark, no para esta CLI corta) y con stdout/stderr
+    ya filtrados del ruido. Devuelve un CompletedProcess con returncode, stdout y stderr limpios."""
+    env = dict(os.environ)
+    for v in _VARS_JVM:
+        env.pop(v, None)
+    r = subprocess.run(["hdfs", "dfs"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, timeout=timeout, env=env)
+    r.stdout = _sin_ruido(r.stdout)
+    r.stderr = _sin_ruido(r.stderr)
+    return r
 # ---------------------------------------------------------------- listados (ls)
 def _listar_local(ruta):
     p = ruta[len("file:"):] if ruta.startswith("file:") else ruta
@@ -63,8 +88,7 @@ def _listar_local(ruta):
 
 def _listar_hdfs(ruta):
     try:
-        r = subprocess.run(["hdfs", "dfs", "-ls", ruta], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True, timeout=90)
+        r = _correr_hdfs(["-ls", ruta], 90)
     except Exception as e:
         return "error:%s" % type(e).__name__, []
     if r.returncode != 0:
@@ -392,8 +416,7 @@ def _es_hdfs(ruta):
     return ruta.startswith("hdfs:") or modo == "hdfs" or bool(shutil.which("hdfs"))
 def _hdfs(args, ruta):
     try:
-        return subprocess.run(["hdfs", "dfs"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=300)
+        return _correr_hdfs(args, 300)
     except Exception as e:
         raise LimpiezaError("no se pudo ejecutar hdfs dfs sobre %s (%s: %s)" % (ruta, type(e).__name__, e))
 def _detalle(r):
