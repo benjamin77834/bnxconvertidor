@@ -2138,6 +2138,10 @@ try:
 except Exception:
     _bd = None
 try:
+    import bank_guard as _bg    # verificaciones previas en modo REAL: salidas de jobs anteriores, FID y --settings
+except Exception:
+    _bg = None
+try:
     from pyspark.sql import SparkSession
     from pyspark.sql.types import (StructType, StructField, StringType,
                                     DoubleType, IntegerType)
@@ -3313,6 +3317,10 @@ def _info_python():
         os.environ.get("PYSPARK_DRIVER_PYTHON") or "(sin definir)"))
 
 
+class _SalidasPreviasInvalidas(Exception):
+    """El job no se ejecuta: faltan/estan vacias/viejas las salidas de jobs anteriores que lee."""
+
+
 def _kernel_main(args, nombres, correr_agg=False):
     """Corre los jobs de kernel EN ORDEN (orden.json / depends_on; pivote primero).
     Devuelve 0 si todos OK, 1 si alguno fallo o se salto.
@@ -3378,6 +3386,14 @@ def _kernel_main(args, nombres, correr_agg=False):
         print("  [demo] config: " + _demo_resumen())
     _info_python()
     _compat_estado()
+    _avisos_real = []
+    if _bg is not None and not demo:
+        try:
+            _avisos_real = _bg.advertencias_ejecucion(args.fid, settings_dir, _here, True)
+        except Exception:
+            _avisos_real = []
+        for _a in _avisos_real:
+            print("  " + _a)
     print("=" * 64)
     if _bc is not None and not args.source:
         try:
@@ -3443,6 +3459,15 @@ def _kernel_main(args, nombres, correr_agg=False):
             log_file = _kernel_entorno(args, settings_dir, not (demo and settings_dir_demo),
                                        env, fid, e.get("model"), e.get("job") or n)
             os.environ["BNX_JOB_ID"] = n    # nombre del job para los mensajes de bank_compat (rps_datapull)
+            if _bg is not None and not demo:
+                for _a in _avisos_real:
+                    _bg.escribir_log(_a, log_file)
+                _stop = _bg.verificar(settings_dir, env, e.get("model"), e.get("job") or n, cohort, fid,
+                                      main_py="main.py")
+                if _stop:
+                    print(_stop)
+                    _bg.escribir_log(_stop, log_file)
+                    raise _SalidasPreviasInvalidas(_stop)
             if _bc is not None:
                 try:
                     _bc.limpiar_faltantes(n)
@@ -3455,6 +3480,12 @@ def _kernel_main(args, nombres, correr_agg=False):
             ok += 1
             _mon_fin(n, "OK")
             resumen.append((n, "OK", dt, ""))
+        except _SalidasPreviasInvalidas:
+            print("[kernel] FIN ERROR %s: no se ejecuto (salidas previas invalidas; ver arriba) | log: %s" % (n, log_file))
+            fail += 1
+            fallidos.add(n)
+            _mon_fin(n, "ERROR")
+            resumen.append((n, "ERROR", time.time() - t0, "no se ejecuto: salidas previas invalidas"))
         except (Exception, SystemExit) as ex:
             dt = time.time() - t0
             cola = " | ".join(l.strip() for l in traceback.format_exc().strip().splitlines()[-6:])
@@ -5600,6 +5631,10 @@ def _bank_diag_fuente():
     """Texto de src/bank_diag.py: viaja en el paquete como bank_diag.py (log de diagnostico en la escritura, solo stdlib)."""
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bank_diag.py"), "r", encoding="utf-8") as fh:
         return fh.read()
+def _bank_guard_fuente():
+    """Texto de src/bank_guard.py: viaja como bank_guard.py (verificaciones previas en modo real, solo stdlib)."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bank_guard.py"), "r", encoding="utf-8") as fh:
+        return fh.read()
 def _compat_analizar(files, py_target):
     """Reporte de compatibilidad de TODAS las librerias del banco del cache contra el codigo/config del modelo
     (los archivos bank_src/** que viajan, mas toolbox/bnmxverse/utils de la wheel pkgcode). None si no hay cache."""
@@ -6401,6 +6436,7 @@ def build_package_from_sources(sources, convert_fn, optimize_fn=None,
         # Log de diagnostico de escritura: viaja SIEMPRE con los jobs del banco, exista o no la cache de wheels
         # (no depende de bank_compat; sin el archivo main.py lo omitiria en silencio).
         files["bank_diag.py"] = _bank_diag_fuente()
+        files["bank_guard.py"] = _bank_guard_fuente()
     # Detectar librerias INTERNAS del banco (toolbox, mex_lib_cs, ...) en el
     # codigo original. Van en requirements.txt (dadas de alta) para visibilidad,
     # y ADEMAS en requirements-bank.txt para que el montaje offline del core
