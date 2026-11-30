@@ -2948,8 +2948,40 @@ def _nombre_job(nombre):
     return dict((k.lower(), k) for k in KERNEL).get(n, n)
 
 
+def _cadena_jobs(modelo, orden=None):
+    """Jobs de kernel del modelo en el orden de dependencias de siempre (pivote, datapull, luego el resto)."""
+    m = str(modelo or "").strip().lower()
+    nombres = [n for n, v in KERNEL.items() if str(v.get("model") or "").lower() == m]
+    if not nombres:
+        return []
+    lista, _deps = _orden_dependencias(nombres, {}, _aplicar_alias(_cargar_orden(orden)),
+                                       modelos=dict((n, (KERNEL[n].get("model"), KERNEL[n].get("job"))) for n in nombres))
+    return lista
+def _leer_vintages_job(entry, env, fid, cohort):
+    """Lector de 'select distinct vintage' con la MISMA sesion que usara el job (Kernel del banco, como
+    _kernel_lanzar): evita crear antes una sesion local distinta a la de YARN. Solo lee la columna vintage."""
+    from toolbox.kernel import Kernel
+    caja = {}
+    def leer(ruta):
+        if "k" not in caja:
+            k = Kernel(entry.get("job"), os.environ["LOG_FILE_PATH"], os.environ["CONF_PATH"])
+            k.launch({"fid": fid, "env": env, "model": entry.get("model"), "job": entry.get("job"),
+                      "cohort": cohort, "verbose": False})
+            caja["k"] = k
+        df = caja["k"].spark.read.parquet(ruta).select("vintage").distinct()
+        return set(str(r[0]) for r in df.collect())
+    return leer
 def _kernel_seleccion(args):
     """(jobs de kernel a correr, si corren ademas los aggregates)."""
+    if getattr(args, "cadena", None):
+        jobs = _cadena_jobs(args.cadena, getattr(args, "orden", None))
+        if not jobs:
+            modelos = sorted(set(v.get("model") or "" for v in KERNEL.values()))
+            raise SystemExit("[cadena] no hay jobs del modelo '%s'. Modelos disponibles: %s"
+                             % (args.cadena, ", ".join(m for m in modelos if m) or "(ninguno)"))
+        args.continuar_si_falla = False    # la cadena SIEMPRE se detiene en el primer job que falla
+        print("[cadena] modelo %s: %s" % (args.cadena, " -> ".join(jobs)))
+        return jobs, False
     if not KERNEL:
         return [], True
     if args.source:
@@ -3317,6 +3349,8 @@ def _info_python():
         os.environ.get("PYSPARK_DRIVER_PYTHON") or "(sin definir)"))
 
 
+class _LimpiezaFallida(Exception):
+    """No se pudo respaldar la carpeta del cohort: el job no se ejecuta sobre datos viejos."""
 class _SalidasPreviasInvalidas(Exception):
     """El job no se ejecuta: faltan/estan vacias/viejas las salidas de jobs anteriores que lee."""
 
@@ -3437,6 +3471,7 @@ def _kernel_main(args, nombres, correr_agg=False):
     ok = fail = skip = 0
     resumen = []
     fallidos = set()
+    _limpieza = _bg.Limpieza() if _bg is not None else None
     for i, n in enumerate(lista):
         e = entradas[n]
         bloquean = [d for d in deps.get(n, []) if d in fallidos]
@@ -3462,12 +3497,29 @@ def _kernel_main(args, nombres, correr_agg=False):
             if _bg is not None and not demo:
                 for _a in _avisos_real:
                     _bg.escribir_log(_a, log_file)
+                try:
+                    _txt_lim = _limpieza.antes_de(settings_dir, env, e.get("model"), e.get("job") or n, cohort, True)
+                except _bg.LimpiezaError as _el:
+                    print(str(_el))
+                    _bg.escribir_log(str(_el), log_file)
+                    raise _LimpiezaFallida(str(_el))
+                if _txt_lim:
+                    print(_txt_lim)
+                    _bg.escribir_log(_txt_lim, log_file)
                 _stop = _bg.verificar(settings_dir, env, e.get("model"), e.get("job") or n, cohort, fid,
                                       main_py="main.py")
                 if _stop:
                     print(_stop)
                     _bg.escribir_log(_stop, log_file)
                     raise _SalidasPreviasInvalidas(_stop)
+                _stop_v, _av_v = _bg.verificar_vintage(settings_dir, env, e.get("model"), e.get("job") or n, cohort,
+                                                       fid, _leer_vintages_job(e, env, fid, cohort), main_py="main.py")
+                for _a in _av_v:
+                    print("[vintage] aviso: " + _a)
+                if _stop_v:
+                    print(_stop_v)
+                    _bg.escribir_log(_stop_v, log_file)
+                    raise _SalidasPreviasInvalidas(_stop_v)
             if _bc is not None:
                 try:
                     _bc.limpiar_faltantes(n)
@@ -3480,6 +3532,12 @@ def _kernel_main(args, nombres, correr_agg=False):
             ok += 1
             _mon_fin(n, "OK")
             resumen.append((n, "OK", dt, ""))
+        except _LimpiezaFallida:
+            print("[kernel] FIN ERROR %s: no se ejecuto (no se pudo respaldar el cohort; ver arriba) | log: %s" % (n, log_file))
+            fail += 1
+            fallidos.add(n)
+            _mon_fin(n, "ERROR")
+            resumen.append((n, "ERROR", time.time() - t0, "no se ejecuto: no se pudo respaldar el cohort"))
         except _SalidasPreviasInvalidas:
             print("[kernel] FIN ERROR %s: no se ejecuto (salidas previas invalidas; ver arriba) | log: %s" % (n, log_file))
             fail += 1
@@ -3553,6 +3611,9 @@ def main():
     ap.add_argument("--orden", help="JSON con el orden de las fuentes (default: orden.json junto a main.py)")
     ap.add_argument("--settings", help="carpeta bin/settings del banco (jobs de kernel run(kernel)); default: $CONF_PATH")
     ap.add_argument("--fid", help="FID del banco (jobs de kernel; default: demo)")
+    ap.add_argument("--cadena", metavar="MODELO",
+                    help="jobs de kernel: corre la cadena completa del modelo en orden de dependencias "
+                         "(pivote, datapull, score...), respalda el cohort una vez al inicio y se detiene al primer error")
     ap.add_argument("--demo", action="store_true",
                     help="jobs de kernel: Spark LOCAL con lecturas sinteticas (sin yarn/Hive/Teradata), aunque haya --settings")
     ap.add_argument("--continuar-si-falla", dest="continuar_si_falla", action="store_true",

@@ -6,8 +6,12 @@
    y, si faltan, avisar si existen para OTRO cohort. Solo listados (ls) de carpetas: nunca lee datos.
 2. advertencias_ejecucion(): FID "demo"/no indicado en modo real y --settings de OTRO paquete.
 
-Variables: BNX_SKIP_PRECHECK_UPSTREAM=1 omite la verificacion de salidas previas (a proposito);
-BNX_PRECHECK_FS=local|hdfs fuerza como se listan las rutas sin esquema.
+3. verificar_vintage(): antes de un job que une el pivote con salidas previas, compara los vintage distintos
+   (select distinct vintage: solo esa columna) del pivote contra cada vector_assembler; si difieren se detiene.
+4. Limpieza por cohort (Limpieza): al empezar el PRIMER job pivote/datapull de un modelo en modo REAL, MUEVE (no
+   borra) working_path/<cohort> a working_path/<cohort>_respaldo_<fecha_hora> y avisa como restaurarlo.
+Variables: BNX_SKIP_PRECHECK_UPSTREAM=1 omite la verificacion de salidas previas y de vintage (a proposito);
+BNX_SKIP_CLEAN_COHORT=1 desactiva la limpieza; BNX_PRECHECK_FS=local|hdfs fuerza como se listan/mueven las rutas sin esquema.
 """
 import json
 import os
@@ -17,6 +21,7 @@ import subprocess
 import time
 
 VAR_OMITIR = "BNX_SKIP_PRECHECK_UPSTREAM"
+VAR_NO_LIMPIAR = "BNX_SKIP_CLEAN_COHORT"
 SUBCARPETA = "vector_assembler"
 
 
@@ -257,3 +262,228 @@ def advertencias_ejecucion(fid_arg, settings_dir, aqui, real):
                        "pueden ser de otra version; usa los de este paquete (bank_src/settings) o confirma que es lo "
                        "que quieres." % (settings_dir, aqui))
     return out
+
+# ---------------------------------------------------------------- vintage (pivote vs salidas previas)
+def _fmt_set(v):
+    return "{%s}" % ", ".join(sorted(v)) if v else "{} (sin filas)"
+def verificar_vintage(settings_dir, env, model, job, cohort, fid, leer, main_py="main.py"):
+    """(mensaje o None, avisos). leer(ruta) -> conjunto de vintage distintos (str) de ese parquet.
+    Solo aplica a jobs que unen el pivote con vector_assembler (mismos settings que salidas_previas).
+    Si no se puede leer algo, solo avisa (no detiene). Mensaje en espanol si los conjuntos difieren."""
+    if os.environ.get(VAR_OMITIR) == "1":
+        return None, []
+    r = rutas_previas(settings_dir, env, model, job, cohort)
+    if not r or not r["pivote"]:
+        return None, []
+    avisos = []
+    try:
+        piv = set(leer(r["pivote"]))
+    except Exception as e:
+        return None, ["no se pudo leer el vintage del pivote %s (%s: %s)" % (r["pivote"], type(e).__name__, str(e)[:120])]
+    malas = []
+    for fuente, ruta in r["previas"]:
+        try:
+            v = set(leer(ruta))
+        except Exception as e:
+            avisos.append("no se pudo leer el vintage de %s (%s: %s)" % (ruta, type(e).__name__, str(e)[:120]))
+            continue
+        if v != piv:
+            malas.append((fuente, ruta, v))
+    if not malas:
+        return None, avisos
+    args = "--settings %s --env %s --cohort %s --fid %s" % (settings_dir, env, cohort, fid)
+    L = ["=" * 64,
+         "[vintage] NO SE EJECUTA %s: el vintage del pivote no coincide con el de las salidas previas (cohort %s)." % (job, cohort),
+         "  El join por (numcliente, vintage) dejaria TODAS las features en NULL sin dar error.",
+         "  pivote   %s" % r["pivote"],
+         "           vintage: %s" % _fmt_set(piv)]
+    for fuente, ruta, v in malas:
+        L.append("  %-8s %s" % (fuente, ruta))
+        L.append("           vintage: %s" % _fmt_set(v))
+    L.append("  Causa probable: salidas de corridas anteriores (de otro pivote) en la carpeta del cohort.")
+    L.append("  Solucion: correr la cadena completa de nuevo para ese cohort (respalda y regenera todo):")
+    L.append("    python %s --cadena %s %s" % (main_py, model, args))
+    L.append("  Para saltar esta verificacion a proposito: export %s=1" % VAR_OMITIR)
+    L.append("=" * 64)
+    return "\n".join(L), avisos
+# ---------------------------------------------------------------- limpieza por cohort (mover, no borrar)
+class LimpiezaError(Exception):
+    """No se pudo respaldar la carpeta del cohort: el job NO debe correr sobre datos viejos."""
+_CLAVES_RUTA = ("working_path", "datapull_path", "pivot_path", "output_path")
+def _corte_cohort(plantilla):
+    """Texto hasta el segmento '{}' (completo) de una ruta plantilla, o None si no hay ese segmento."""
+    segs = plantilla.split("/")
+    if "{}" not in segs:
+        return None, []
+    i = segs.index("{}")
+    return "/".join(segs[:i + 1]), [x for x in segs[i + 1:] if x]
+def plan_limpieza(settings_dir, env, model, cohort):
+    """Carpetas del cohort que escriben los jobs del modelo, derivadas como el banco:
+    general_root + <clave>.format(cohort) cortado en el segmento '{}' (working_path/datapull_path/pivot_path/
+    output_path de <model>/*.json) y config_custom.json (env.<env>.working_path + cohort; pivot_path).
+    Devuelve {"dirs": [...], "conservar": [subcarpeta del pivote]} o None si no se puede derivar.
+    Si el cohort no es un nombre simple (p. ej. trae '/'), devuelve None."""
+    c = str(cohort or "")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", c):
+        return None
+    jobs = _leer_json(os.path.join(settings_dir, "jobs.json")) or {}
+    root = (jobs.get(env) or {}).get("general_root")
+    mdir = os.path.join(settings_dir, model or "")
+    dirs, conservar = [], []
+    def _agregar(d):
+        d = d.rstrip("/")
+        if d and d not in dirs:
+            dirs.append(d)
+    try:
+        archivos = sorted(f for f in os.listdir(mdir) if f.endswith(".json"))
+    except OSError:
+        return None
+    for f in archivos:
+        data = _leer_json(os.path.join(mdir, f)) or {}
+        if f == "config_custom.json":
+            cfg = (data.get("env") or {}).get(env) or {}
+            wp = cfg.get("working_path")
+            if isinstance(wp, str) and wp.startswith("/") and "{}" not in wp:
+                _agregar(wp.rstrip("/") + "/" + c)
+            for k in ("pivot_path", "working_path"):
+                v = cfg.get(k)
+                if isinstance(v, str) and v.startswith("/") and "{}" in v:
+                    pref, resto = _corte_cohort(v)
+                    if pref:
+                        _agregar(pref.replace("{}", c))
+                        if k == "pivot_path" and resto and resto[0] not in conservar:
+                            conservar.append(resto[0])
+            continue
+        cfg = data.get(env) or {}
+        if not isinstance(cfg, dict) or not isinstance(root, str):
+            continue
+        for k in _CLAVES_RUTA:
+            v = cfg.get(k)
+            if not isinstance(v, str) or v.startswith("/"):
+                continue
+            pref, resto = _corte_cohort(v)
+            if not pref:
+                continue
+            _agregar(root + pref.replace("{}", c))
+            if (k == "pivot_path" or (k == "working_path" and f[:-5] in _PIVOTES)) and resto and resto[0] not in conservar:
+                conservar.append(resto[0])
+    if not dirs:
+        return None
+    return {"dirs": dirs, "conservar": conservar}
+_PIVOTES = ("pivot", "pivote")
+def _local(ruta):
+    p = ruta[len("file:"):] if ruta.startswith("file:") else ruta
+    return re.sub(r"^//+", "/", p)
+def _es_hdfs(ruta):
+    modo = (os.environ.get("BNX_PRECHECK_FS") or "").lower()
+    if ruta.startswith("file:") or modo == "local":
+        return False
+    return ruta.startswith("hdfs:") or modo == "hdfs" or bool(shutil.which("hdfs"))
+def _hdfs(args, ruta):
+    try:
+        return subprocess.run(["hdfs", "dfs"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=300)
+    except Exception as e:
+        raise LimpiezaError("no se pudo ejecutar hdfs dfs sobre %s (%s: %s)" % (ruta, type(e).__name__, e))
+def _detalle(r):
+    t = ((r.stderr or "") + (r.stdout or "")).strip()
+    return t.splitlines()[-1][:200] if t else "codigo %s" % r.returncode
+def _existe(ruta):
+    if _es_hdfs(ruta):
+        r = _hdfs(["-test", "-e", ruta], ruta)
+        if r.returncode == 0:
+            return True
+        if r.returncode == 1 and not (r.stderr or "").strip():
+            return False
+        raise LimpiezaError("no se pudo comprobar si existe %s: %s" % (ruta, _detalle(r)))
+    return os.path.exists(_local(ruta))
+def _mkdir(ruta):
+    if _es_hdfs(ruta):
+        r = _hdfs(["-mkdir", "-p", ruta], ruta)
+        if r.returncode != 0:
+            raise LimpiezaError("no se pudo crear %s: %s" % (ruta, _detalle(r)))
+        return
+    try:
+        os.makedirs(_local(ruta))
+    except OSError as e:
+        raise LimpiezaError("no se pudo crear %s: %s" % (ruta, e))
+def _mover(origen, destino):
+    if _es_hdfs(origen):
+        r = _hdfs(["-mv", origen, destino], origen)
+        if r.returncode != 0:
+            raise LimpiezaError("no se pudo mover %s a %s: %s" % (origen, destino, _detalle(r)))
+        return
+    try:
+        os.rename(_local(origen), _local(destino))
+    except OSError as e:
+        raise LimpiezaError("no se pudo mover %s a %s: %s" % (origen, destino, e))
+def _cmd_mv(origen, destino):
+    return ("hdfs dfs -mv %s %s" if _es_hdfs(origen) else "mv %s %s") % (origen, destino)
+def respaldar_cohort(carpeta, conservar=(), sello=None):
+    """Mueve la carpeta del cohort a <carpeta>_respaldo_<AAAAMMDD_HHMMSS> (renombrar, no borra nada).
+    Con 'conservar' (subcarpetas, p. ej. la del pivote) mueve solo el resto del contenido a esa carpeta de respaldo.
+    Devuelve {"movido": bool, "respaldo": ruta, "restaurar": [comandos], "nada": motivo}. LimpiezaError si falla."""
+    carpeta = carpeta.rstrip("/")
+    sello = sello or time.strftime("%Y%m%d_%H%M%S")
+    resp = "%s_respaldo_%s" % (carpeta, sello)
+    if not _existe(carpeta):
+        return {"movido": False, "respaldo": None, "restaurar": [], "nada": "la carpeta no existe (primera corrida del cohort)"}
+    if _existe(resp):
+        raise LimpiezaError("el destino del respaldo ya existe: %s (reintenta en un segundo)" % resp)
+    if not conservar:
+        _mover(carpeta, resp)
+        return {"movido": True, "respaldo": resp, "nada": None, "restaurar": [
+            _cmd_mv(carpeta, "%s_nuevo_%s" % (carpeta, sello)) + "    # solo si la corrida nueva ya creo la carpeta",
+            _cmd_mv(resp, carpeta)]}
+    est, ents = listar(carpeta)
+    if est != "ok":
+        raise LimpiezaError("no se pudo listar %s (%s)" % (carpeta, est))
+    mover = [e["name"] for e in ents if e["name"] not in conservar]
+    if not mover:
+        return {"movido": False, "respaldo": None, "restaurar": [], "nada": "no hay nada que mover (solo queda: %s)" % ", ".join(conservar)}
+    _mkdir(resp)
+    hechos = []
+    for n in mover:
+        _mover("%s/%s" % (carpeta, n), "%s/%s" % (resp, n))
+        hechos.append(n)
+    return {"movido": True, "respaldo": resp, "nada": None,
+            "restaurar": [_cmd_mv("%s/%s" % (resp, n), "%s/%s" % (carpeta, n)) for n in hechos]}
+class Limpieza:
+    """Una por corrida: limpia el cohort del modelo solo antes del PRIMER job del modelo en esta corrida y solo
+    si ese job es pivote (todo el cohort) o datapull (todo menos el pivote). Jobs posteriores (score...) no limpian."""
+    def __init__(self):
+        self.vistos = set()
+    @staticmethod
+    def tipo(job):
+        j = str(job or "").lower()
+        return "pivote" if j in _PIVOTES else ("datapull" if j == "datapull" else None)
+    def antes_de(self, settings_dir, env, model, job, cohort, real=True, sello=None):
+        """Texto en espanol de lo hecho (o None si no corresponde). Lanza LimpiezaError si no se pudo respaldar."""
+        primero = model not in self.vistos
+        self.vistos.add(model)
+        if not real or not primero or self.tipo(job) is None:
+            return None
+        if os.environ.get(VAR_NO_LIMPIAR) == "1":
+            return "[limpieza] desactivada (%s=1): no se respalda nada de %s/%s." % (VAR_NO_LIMPIAR, model, cohort)
+        plan = plan_limpieza(settings_dir, env, model, cohort)
+        if not plan:
+            return ("[limpieza] AVISO: no se pudo derivar la carpeta del cohort %s desde los settings de %s "
+                    "(faltan working_path/datapull_path con '{}'); NO se respaldo nada." % (cohort, model))
+        conservar = plan["conservar"] if self.tipo(job) == "datapull" else []
+        L = ["[limpieza] cohort %s de %s: antes de %s se mueven (no se borran) las salidas intermedias anteriores." % (cohort, model, job)]
+        for d in plan["dirs"]:
+            try:
+                r = respaldar_cohort(d, conservar, sello)
+            except LimpiezaError as e:
+                raise LimpiezaError("[limpieza] ERROR: no se pudo respaldar %s: %s. NO se ejecuta %s para no "
+                                    "seguir sobre datos viejos. Corrige el permiso/ruta o desactiva la limpieza "
+                                    "a proposito con export %s=1." % (d, e, job, VAR_NO_LIMPIAR))
+            if not r["movido"]:
+                L.append("  %s: %s" % (d, r["nada"]))
+                continue
+            L.append("  %s -> %s" % (d, r["respaldo"]))
+            if conservar:
+                L.append("  (se conserva: %s, que es la entrada de datapull)" % ", ".join(conservar))
+            L.append("  Para restaurar:")
+            L += ["    " + c for c in r["restaurar"]]
+        return "\n".join(L)
