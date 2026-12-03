@@ -27,6 +27,7 @@ import sys
 import tempfile
 import zipfile
 
+from src import pkg_compat
 from src import vendor_cache as vc
 
 MANIFEST = "vendor-manifest.json"
@@ -335,19 +336,7 @@ def formatear_piezas(est):
 
 # ------------------------------------------------------------------ metadatos / cierre
 def _packaging():
-    try:
-        from packaging.markers import Marker
-        from packaging.requirements import Requirement
-        from packaging.specifiers import SpecifierSet
-        from packaging.version import Version
-    except ImportError:
-        from pip._vendor.packaging.markers import Marker
-        from pip._vendor.packaging.requirements import Requirement
-        from pip._vendor.packaging.specifiers import SpecifierSet
-        from pip._vendor.packaging.version import Version
-    return Marker, Requirement, SpecifierSet, Version
-
-
+    return pkg_compat.cargar()
 def _requires_dist(whl):
     try:
         with zipfile.ZipFile(whl) as z:
@@ -396,6 +385,8 @@ def calcular_cierre(archivos, tops, v, plat):
     for t in tops:
         try:
             r = Requirement(t)
+        except pkg_compat.NoSoportado:
+            raise
         except Exception:
             continue
         cola.append(r)
@@ -415,6 +406,8 @@ def calcular_cierre(archivos, tops, v, plat):
         for ln in _requires_dist(f):
             try:
                 rr = Requirement(ln)
+            except pkg_compat.NoSoportado:
+                raise
             except Exception:
                 continue
             if rr.marker is not None and not rr.marker.evaluate(env):

@@ -95,5 +95,12 @@ def main(argv=None):
     return 0
 
 
+def _main_seguro(argv=None):
+    from src.pkg_compat import NoSoportado
+    try:
+        return main(argv)
+    except NoSoportado as e:
+        print("[tool] ERROR: %s" % e, file=sys.stderr)
+        return 2
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_main_seguro())

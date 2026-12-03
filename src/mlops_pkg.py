@@ -5628,6 +5628,7 @@ _MLOPS_VENDOR_CACHE = os.path.join(_vc.cache_dir(), "mlops_deps")
 # utils como codigo de path). Son Python puro, sirven para cualquier plataforma/
 # version. Vive fuera de git. 'wheels/' = sdist pip-instalables; 'pkgcode/' =
 # modulos que el codigo espera en el PYTHONPATH (toolbox, etc.).
+from src import pkg_compat as _pc   # packaging con respaldo stdlib (sin packaging ni pip)
 from src import vendor_modular as _vm   # piezas modulares: pyspark / ciencia / banco
 # 'banco/' (layout nuevo) o 'bank_libs/' (viejo): vendor_cache.banco_dir elige el que exista.
 _BANK_LIBS_CACHE = _vc.banco_dir()
@@ -5982,10 +5983,7 @@ def _pool_dirs_viejos(raiz, serie_dir, extra_steps, ml):
 def _reqs_para(version, lineas, incluir_spark, plataforma="linux"):
     """Requisitos (sin markers) que aplican a una version de Python destino en la plataforma
     (linux por defecto; tambien windows / macos)."""
-    try:
-        from packaging.requirements import Requirement
-    except ImportError:          # pip trae packaging vendorizado
-        from pip._vendor.packaging.requirements import Requirement
+    _Requirement = _pc.cargar()[1]      # packaging, pip._vendor.packaging o respaldo stdlib
     env = _vm.env_destino(version, plataforma)
     out = []
     for ln in lineas:
@@ -5993,7 +5991,9 @@ def _reqs_para(version, lineas, incluir_spark, plataforma="linux"):
         if not ln:
             continue
         try:
-            r = Requirement(ln)
+            r = _Requirement(ln)
+        except _pc.NoSoportado:
+            raise
         except Exception:
             continue
         if r.marker is not None and not r.marker.evaluate(env):
@@ -6011,10 +6011,7 @@ def _fijar_pandas_numpy(serie_dir, extra_steps, incluir_spark, v, dl):
     """Con la pila de ciencia de datos: archivo de constraints que FIJA pandas/numpy a lo
     que ya resuelve el paquete sin ella (p.ej. pandas 1.3.1 del banco en py3.8), para no
     cambiar la version del usuario ni bajar otro pandas/numpy. None si no hay nada."""
-    try:
-        from packaging.version import Version as _Ver
-    except ImportError:
-        from pip._vendor.packaging.version import Version as _Ver
+    _Ver = _pc.cargar()[3]
     base_pool = _pool_wheels(serie_dir, extra_steps, incluir_spark, ml=False)
     abi_ = "cp" + v.replace(".", "")
     fijas = []

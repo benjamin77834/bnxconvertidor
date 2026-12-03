@@ -53,10 +53,8 @@ def _requiere(path, log=None):
             log("[orq_entorno] AVISO: wheel ilegible, se asume sin dependencias: %s"
                 % os.path.basename(path))
         return []
-    try:
-        from packaging.markers import Marker
-    except ImportError:
-        Marker = None
+    from src import pkg_compat
+    Marker = pkg_compat.cargar()[0]
     out = []
     for ln in texto.splitlines():
         if not ln.startswith("Requires-Dist:"):
