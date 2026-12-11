@@ -18,3 +18,5 @@ export const ORQUESTADOR_URL = `${API_URL}/orquestador`
 export const MIGRACION_URL = `${API_URL}/migracion`
 // Presentación ejecutiva (vista previa, PowerPoint y PDF)
 export const PRESENTACION_URL = `${API_URL}/presentacion`
+// Monitor: logs de ejecucion y clúster YARN (solo localhost)
+export const MONITOR_URL = `${API_URL}/api/monitor`
