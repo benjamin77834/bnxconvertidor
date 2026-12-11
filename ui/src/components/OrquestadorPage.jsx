@@ -6,6 +6,7 @@ import ReactFlow, {
 import 'reactflow/dist/style.css'
 import { ORQUESTADOR_URL, MONITOR_URL } from '../config'
 import ParquetVisor from './ParquetVisor'
+import GuiaMonitorPanel from './GuiaMonitorPanel'
 import ParamsPanel from './ParamsPanel'
 import DatosEntradasModal from './DatosEntradasModal'
 
@@ -765,6 +766,7 @@ function MonitorPanel({ t, btn, card }) {
 
   return (
     <div style={{ ...PANEL_SCROLL, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <GuiaMonitorPanel t={t} />
       <div ref={yarnRef} style={{ ...card, minWidth: 0, minHeight: 0 }}>
         <h4 style={{ margin: '0 0 8px' }}>Clúster YARN</h4>
         {info && !yarnOk && <div style={{ fontSize: 12, color: t.muted }}>{info.error || 'YARN no está disponible en este equipo.'} Las secciones de logs siguen funcionando.</div>}

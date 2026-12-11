@@ -660,7 +660,12 @@ def _imports_pandas_numpy(code):
 _PLANTILLAS_SIN_PANDAS = ("tests/", "bnx_demo/", "framework_mlops_v2/core/", "framework_mlops_v2/features/",
                           "framework_mlops_v2/monitoring/", "framework_mlops_v2/scoring/",
                           "framework_mlops_v2/pipeline.py", "framework_mlops_metrics_pkg/", "mex_lib_cs/")
-_PLANTILLAS_RAIZ = ("main.py", "check_env.py", "bnx_sparkconf.py", "probe_workers.py", "setup.py")
+_PLANTILLAS_RAIZ = ("main.py", "check_env.py", "bnx_sparkconf.py", "probe_workers.py", "setup.py", "bnx_monitor.py")
+def _monitor_py():
+    """Monitor en terminal (tools/bnx_monitor.py, un solo archivo stdlib) para que viaje en cada paquete."""
+    ruta = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "bnx_monitor.py")
+    with open(ruta, encoding="utf-8") as fh:
+        return fh.read()
 
 
 def decidir_pandas(files, ml_libs=None, extra_steps=False, ciencia=False, codigo_banco=None, max_archivos=6):
@@ -4188,6 +4193,13 @@ Ejemplo de ejecución local (para probar sin cluster): `bash run.sh --config cfg
   una clave, el log dice cual, en que archivo deberia estar y si existe en otro ambiente (`--env prod`). `--env` elige uat/prod/sbx.
 - DEMO: `local[N]` con `N = BNX_DEMO_CORES` o `min(4, max(1, cpus-1))`, AQE y `repartition(n)` acotado a `2N`; driver `BNX_DEMO_MEM` (4g).
   Monitoreo de CPU/memoria en el log (`TABLA DE TIEMPOS` y linea `CPU: promedio ...`; `BNX_MONITOR=0` lo apaga, `BNX_MONITOR_INTERVALO` s).
+- Monitor en terminal (`bnx_monitor.py`, solo Python 3.8+ estandar; sirve en bash y PowerShell, sin instalar nada):
+  `python3 bnx_monitor.py yarn --watch 10` (mis aplicaciones YARN, refresco cada 10 s) ·
+  `python3 bnx_monitor.py estado application_<id>` (State y Diagnostics) ·
+  `python3 bnx_monitor.py yarn-logs application_<id> --errores --max-lineas 200` ·
+  `python3 bnx_monitor.py log logs/2024_01/<archivo>.log --filtro ERROR --seguir` ·
+  `python3 bnx_monitor.py resumen logs/2024_01/<archivo>.log` (jobs OK/ERROR y la linea exacta del error).
+  Carpetas extra de logs: `BNX_MONITOR_DIRS=/ruta`. Terminar una app propia: `BNX_MONITOR_PERMITIR_KILL=1 python3 bnx_monitor.py matar application_<id>`.
 - Simulacion en Linux RHEL 8 desde una Mac (Podman): ver el README del portal (`tools/linux/simular_en_linux.sh`).
 - Si sale `No module named 'pandas'` (módulos del banco que lo importan): `.venv/bin/python -c "import pandas, sys; print(sys.executable)"`,
   `ls .venv/.bnx_setup_ok` (si no existe, setup.sh no terminó) y `bash setup.sh`.
@@ -6539,6 +6551,7 @@ def build_package_from_sources(sources, convert_fn, optimize_fn=None,
     files["run.sh"] = _RUN_SH
     files["bnx_sparkconf.py"] = _SPARKCONF_PY
     files["probe_workers.py"] = _PROBE_WORKERS_PY
+    files["bnx_monitor.py"] = _monitor_py()
     files["cfg.example.json"] = _CFG_EXAMPLE
     files["NOTAS_EJECUCION.md"] = _NOTAS_EJECUCION
     files["pytest.ini"] = _PYTEST_INI   # pytest solo en tests/, ignora __MACOSX/vendor
@@ -6826,6 +6839,7 @@ def build_mlops_package(include_bank_libs=True, extra_steps=False,
         "run.sh": _RUN_SH,
         "bnx_sparkconf.py": _SPARKCONF_PY,
         "probe_workers.py": _PROBE_WORKERS_PY,
+        "bnx_monitor.py": _monitor_py(),
         "cfg.example.json": _CFG_EXAMPLE,
         "NOTAS_EJECUCION.md": _NOTAS_EJECUCION,
         "pytest.ini": _PYTEST_INI,
