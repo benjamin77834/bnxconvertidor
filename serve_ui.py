@@ -203,6 +203,8 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
             self._proyecto_importar_seguro()
         elif path.startswith("/orquestador/") or path.startswith("/api/orquestador/"):
             self._orquestador_seguro(path)
+        elif path.startswith(("/monitor/", "/api/monitor/")):
+            self._monitor_seguro(path)
         elif path.startswith(("/migracion/", "/api/migracion/")):
             self._migracion_seguro(path)
         elif path.startswith(("/presentacion/", "/api/presentacion/")):
@@ -308,6 +310,10 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
             self._orquestador_seguro(path)
             return
 
+        # Monitor (logs de ejecucion y YARN): solo desde esta maquina
+        if path.startswith(("/monitor/", "/api/monitor/")):
+            self._monitor_seguro(path)
+            return
         # Migracion de grafos (lotes, grafos, resumen, personas, exportar)
         if path.startswith(("/migracion/", "/api/migracion/")):
             self._migracion_seguro(path)
@@ -3871,6 +3877,46 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
             import traceback as _tb
             tb = _tb.format_exc()
             print(f"[!] Error en {path}:\n{tb}")
+            try:
+                self._json_response(500, {"ok": False, "error": f"{type(e).__name__}: {str(e)[:500]}"})
+            except Exception:
+                pass
+    def _monitor_seguro(self, path):
+        """Pagina 'Monitor': logica en src/monitor.py. Lee logs y consulta YARN: todas las acciones
+        solo desde esta maquina. Siempre responde JSON (o el log descargado)."""
+        try:
+            from src import monitor as _mon
+            action = path.rstrip("/").rsplit("/", 1)[-1]
+            err = self._orq_local_only()
+            if err:
+                self._json_response(403, {"ok": False, "error": err})
+                return
+            if self.command == "GET":
+                q = urlparse(self.path).query
+                data = {k: v[0] for k, v in parse_qs(q).items()}
+            else:
+                n = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(n) if n else b""
+                try:
+                    data = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+            if action in _mon.ACCIONES_ESCRITURA and self.command != "POST":
+                self._json_response(405, {"ok": False, "error": "use POST para %s" % action})
+                return
+            status, res = _mon.handle(action, data)
+            if status == 200 and res.get("binario"):
+                cont, nombre, ctype = res["binario"]
+                self._binary_response(cont, nombre, ctype)
+                return
+            self._json_response(status, res)
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as e:  # noqa: BLE001
+            import traceback as _tb
+            print(f"[!] Error en {path}:\n{_tb.format_exc()}")
             try:
                 self._json_response(500, {"ok": False, "error": f"{type(e).__name__}: {str(e)[:500]}"})
             except Exception:

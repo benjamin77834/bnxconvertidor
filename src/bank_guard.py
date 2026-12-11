@@ -47,7 +47,7 @@ def escribir_log(texto, ruta=None):
 
 # ---------------------------------------------------------------- hdfs CLI (ruido de la JVM)
 _RUIDO_JVM = ("Picked up JAVA_TOOL_OPTIONS", "Picked up _JAVA_OPTIONS", "Picked up JDK_JAVA_OPTIONS",
-              "NOTE: Picked up")
+              "NOTE: Picked up", "WARNING: YARN_OPTS has been replaced", "WARNING: HADOOP_OPTS")
 _RUIDO_WARN = ("WARN util.NativeCodeLoader", "WARN NativeCodeLoader")
 _VARS_JVM = ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")
 def _sin_ruido(txt):
