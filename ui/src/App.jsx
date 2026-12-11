@@ -776,6 +776,7 @@ export default function App() {
         { id: 'grafos', label: '📁 Grafos' },
         { id: 'orquestador', label: '🧭 Orquestador' },
         { id: 'migracion', label: '🚚 Migración de grafos' },
+        { id: 'monitor', label: '📈 Monitor' },
         { id: 'presentacion', label: '📽️ Presentación' },
       ],
     },
