@@ -3,6 +3,7 @@ import { COMPILE_URL, PIPELINE_URL, PIPELINE_STATUS_URL } from '../config'
 import CostEstimateCard from './CostEstimateCard'
 import DataSourcePanel from './DataSourcePanel'
 import TerminalGuide from './TerminalGuide'
+import ManualTipadoPanel, { columnaDe } from './ManualTipadoPanel'
 import { metricsFromResult, estimateGraphCost } from '../costEstimator'
 import * as testRunner from '../testRunnerStore'
 
@@ -16,8 +17,6 @@ const EXPORT_BUNDLE_URL = COMPILE_URL.replace(/\/compile$/, '/export/bundle')
 const DOWNLOAD_URL = COMPILE_URL.replace(/\/compile$/, '/download')
 const DATABRICKS_URL = COMPILE_URL.replace(/\/compile$/, '/datagen/databricks')
 
-const TYPES = ['string', 'integer', 'decimal', 'date', 'datetime', 'boolean']
-const PII_CATEGORIES = ['', 'name', 'email', 'phone', 'card', 'account', 'ssn', 'address', 'dob', 'id']
 
 // Etiqueta visual para entrada/salida
 const IO_META = {
@@ -49,7 +48,7 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
     { name: 'customer_name', type: 'string', pii: 'name' },
     { name: 'risk_score', type: 'decimal', pii: '' },
     { name: 'last_updated_date', type: 'date', pii: '' },
-  ])
+  ].map(columnaDe))
   const [nodeName, setNodeName] = useState('manual_dataset')
 
   // --- Comunes ---
@@ -194,7 +193,7 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
       h += `<table><thead><tr><th>Nodo</th><th>I/O</th><th>Filas</th><th>Columnas (tipo · PII)</th></tr></thead><tbody>`
       for (const d of datasets) {
         const cols = (d.columns || []).map(c => `${esc(c.name)}:${esc(c.type)}${c.pii ? ' · PII=' + esc(c.pii) : ''}`).join(', ')
-        h += `<tr><td>${esc(d.node)}</td><td>${esc(d.io || 'output')}</td><td>${esc(d.rows ?? (d.content ? '' : 0))}</td><td>${cols}</td></tr>`
+        h += `<tr><td>${esc(d.node)}</td><td>${esc(d.io || 'output')}</td><td>${esc(d.total ?? d.rows ?? (d.content ? '' : 0))}</td><td>${cols}</td></tr>`
       }
       h += `</tbody></table>`
     } else {
@@ -767,20 +766,12 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
   // -------------------------------------------------------------------------
   // Modo manual: editar columnas
   // -------------------------------------------------------------------------
-  const addColumn = () =>
-    setColumns(c => [...c, { name: `campo_${c.length + 1}`, type: 'string', pii: '' }])
-  const removeColumn = (i) =>
-    setColumns(c => c.filter((_, idx) => idx !== i))
-  const updateColumn = (i, key, value) =>
-    setColumns(c => c.map((col, idx) => (idx === i ? { ...col, [key]: value } : col)))
 
   // -------------------------------------------------------------------------
   // Cargar esquema desde grafo hacia el editor manual (para "traer el grafo")
   // -------------------------------------------------------------------------
   const importSchemaToManual = (schemaColumns, node) => {
-    setColumns(schemaColumns.map(c => ({
-      name: c.name, type: c.type, pii: c.pii || '',
-    })))
+    setColumns(schemaColumns.map(c => columnaDe({ name: c.name, type: c.type, pii: c.pii || '' })))
     if (node) setNodeName(node)
     setMode('manual')
   }
@@ -961,7 +952,7 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
   const ds = visibleDatasets[activeDataset] || visibleDatasets[0]
 
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
         <div>
@@ -1153,35 +1144,12 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
             </div>
           </div>
 
-          {/* Tabla de columnas */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '2fr 1.2fr 1.2fr 40px', gap: 8, fontSize: 10, color: t.dim, textTransform: 'uppercase' }}>
-              <span>Nombre</span><span>Tipo</span><span>PII (redacción)</span><span></span>
-            </div>
-            {columns.map((col, i) => (
-              <div key={i} style={{ display: 'grid', gridTemplateColumns: '2fr 1.2fr 1.2fr 40px', gap: 8, alignItems: 'center' }}>
-                <input value={col.name} onChange={e => updateColumn(i, 'name', e.target.value)}
-                  style={inputStyle} placeholder="nombre_campo" />
-                <select value={col.type} onChange={e => updateColumn(i, 'type', e.target.value)} style={inputStyle}>
-                  {TYPES.map(ty => <option key={ty} value={ty}>{ty}</option>)}
-                </select>
-                <select value={col.pii} onChange={e => updateColumn(i, 'pii', e.target.value)} style={inputStyle}>
-                  {PII_CATEGORIES.map(p => <option key={p} value={p}>{p === '' ? '(auto)' : p}</option>)}
-                </select>
-                <button onClick={() => removeColumn(i)} style={{
-                  ...btn(false, '#ef4444'), padding: '4px', fontSize: 14,
-                }} title="Quitar columna">✕</button>
-              </div>
-            ))}
-          </div>
-          <button onClick={addColumn} style={{ ...btn(false, '#22c55e'), alignSelf: 'flex-start' }}>
-            ➕ Agregar columna
-          </button>
+          <ManualTipadoPanel t={t} btn={btn} inputStyle={inputStyle} label={label} columns={columns} setColumns={setColumns}
+            nodeName={nodeName} onResult={(r) => { setActiveDataset(0); setIoFilter('all'); setResult(r) }} onError={setError} />
         </div>
       )}
-
       {/* --- CONTROLES --- */}
-      <div style={{ ...card, display: 'flex', gap: 16, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+      {mode !== 'manual' && <div style={{ ...card, display: 'flex', gap: 16, alignItems: 'flex-end', flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <span style={label}>Filas</span>
           <input type="number" min={1} max={10000} value={nRows}
@@ -1200,7 +1168,7 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
           background: '#22c55e', color: '#000', border: 'none', fontSize: 14, fontWeight: 700,
           opacity: loading ? 0.6 : 1,
         }}>{loading ? '⏳ Generando...' : '🧪 Generar datos'}</button>
-      </div>
+      </div>}
 
       {/* --- ERROR --- */}
       {error && (
@@ -1341,9 +1309,9 @@ export default function DataGenPage({ theme, graphMp = '', graphXfr = '', compil
               </table>
             </div>
           )}
-          {ds && ds.rows.length > 50 && (
+          {ds && (ds.total || ds.rows.length) > 50 && (
             <span style={{ fontSize: 11, color: t.dim }}>
-              Mostrando 50 de {ds.rows.length} filas. Descarga para ver todas.
+              Mostrando 50 de {(ds.total || ds.rows.length).toLocaleString('es')} filas. Descarga para ver todas.
             </span>
           )}
         </div>

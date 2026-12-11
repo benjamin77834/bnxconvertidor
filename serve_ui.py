@@ -4191,6 +4191,10 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
         action = path.rstrip("/").rsplit("/", 1)[-1]
         orq_re = r"orquestacion_[\w.\-()]+\.json"
 
+        if action.startswith("datagen_") and not data.get("file"):
+            # Datos sinteticos > Esquema manual: sin plan (solo desde esta maquina, ver _orq_datagen)
+            self._orq_datagen(action, data, root, orq_re)
+            return
         if action == "list":
             plans = [os.path.relpath(f, root) for f in sorted(
                 _glob.glob(os.path.join(root, "output", "**", "orquestacion_*.json"), recursive=True))]

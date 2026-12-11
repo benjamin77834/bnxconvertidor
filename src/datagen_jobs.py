@@ -133,8 +133,48 @@ def _restricciones_grafo(plan, ruta):
     return {}
 
 
-def _columnas_saneadas(columnas, restr):
-    """Solo name/type/formato/con_signo vienen del cliente; las restricciones, del plan."""
+PII_CATEGORIAS = ("name", "email", "phone", "card", "account", "ssn", "address", "dob", "id", "secret")
+VISTA_MAX_FILAS = 10000     # tope de la vista previa instantanea (sin proceso aparte)
+VISTA_FILAS_JOB = 20        # filas que el trabajo guarda en vista.json
+
+
+def _familia_de(tipo):
+    m = dt._RE_TIPO.match(tipo) if isinstance(tipo, str) else None
+    base = dt._ALIAS.get(m.group(1).lower()) if m else None
+    return dt._FAMILIA.get(base)
+
+
+def _pii_manual(item, c, avisos):
+    """Esquema manual: la categoria PII la elige el cliente (vacia = autodeteccion por nombre, como antes).
+    Solo enmascara columnas de texto; en una columna numerica/fecha/booleana se ignora y se avisa."""
+    pii = c.get("pii")
+    if pii in (None, "", "auto"):
+        auto = True
+        pii = None
+    elif pii in ("none", "ninguna", False):
+        return
+    elif pii in PII_CATEGORIAS:
+        auto = False
+    else:
+        raise dt.ErrorDatagen("Categoria PII invalida en '%s': '%s'. Validas: %s."
+                              % (item.get("name"), pii, ", ".join(PII_CATEGORIAS)))
+    fam = _familia_de(item.get("type"))
+    if fam != "texto":
+        if not auto and pii:
+            avisos.append("La columna '%s' es %s y la redaccion PII (%s) solo aplica a tipos de texto "
+                          "(varchar/char/string): se genera segun su tipo, sin enmascarar."
+                          % (item.get("name"), item.get("type"), pii))
+        return
+    if auto:
+        from src import datagen
+        pii = datagen.detect_pii(str(item.get("name") or ""))
+    if pii:
+        item["pii"] = pii
+
+
+def _columnas_saneadas(columnas, restr, manual=False, avisos=None):
+    """Solo name/type/formato/con_signo vienen del cliente; las restricciones, del plan.
+    En modo manual (sin plan) tambien se acepta `pii` (validada)."""
     if not isinstance(columnas, list):
         raise dt.ErrorDatagen("Defina al menos una columna.")
     out = []
@@ -149,6 +189,8 @@ def _columnas_saneadas(columnas, restr):
             item["con_signo"] = True
         if isinstance(n, str):
             item.update(restr.get(n.lower(), {}))
+        if manual:
+            _pii_manual(item, c, avisos if avisos is not None else [])
         out.append(item)
     return out
 
@@ -167,7 +209,8 @@ def iniciar(plan, data, raiz):
             restr = _restricciones_grafo(plan, ruta)
         except Exception as e:  # noqa: BLE001  (un plan raro no debe tumbar la generacion)
             raise ErrorJob("No se pudieron leer las restricciones del plan: %s" % str(e)[:200], 400)
-    columnas = _columnas_saneadas(data.get("columnas"), restr)
+    avisos = []
+    columnas = _columnas_saneadas(data.get("columnas"), restr, manual=bool(data.get("manual")), avisos=avisos)
     opciones = data.get("opciones") if isinstance(data.get("opciones"), dict) else {}
     v = dt.validar_solicitud(columnas, data.get("filas"), data.get("formatos"), opciones)
     mb = dt.estimar_mb(v["cols"], v["filas"], v["formatos"])
@@ -188,7 +231,8 @@ def iniciar(plan, data, raiz):
             "columnas": columnas, "filas": v["filas"], "formatos": v["formatos"],
             "opciones": opciones})
         prog = {"job": job, "estado": "iniciando", "filas": 0, "filas_total": v["filas"], "pct": 0,
-                "seg": 0, "bytes": 0, "mb_estimados": mb, "archivos": [], "mensaje": ""}
+                "seg": 0, "bytes": 0, "mb_estimados": mb, "archivos": [], "mensaje": "",
+                "advertencias": avisos}
         _escribir_json(os.path.join(d, "progreso.json"), prog)
         env = dict(os.environ)
         env.update({"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"})
@@ -209,11 +253,48 @@ def iniciar(plan, data, raiz):
     return prog
 
 
+def vista(data):
+    """Vista instantanea (hasta VISTA_MAX_FILAS filas) con el mismo generador y semilla que el trabajo:
+    las primeras filas coinciden con las del archivo. Devuelve columnas, filas (texto) y el CSV completo."""
+    data = data if isinstance(data, dict) else {}
+    avisos = []
+    columnas = _columnas_saneadas(data.get("columnas"), {}, manual=True, avisos=avisos)
+    opciones = data.get("opciones") if isinstance(data.get("opciones"), dict) else {}
+    v = dt.validar_solicitud(columnas, data.get("filas"), ["csv"], opciones)
+    if v["filas"] > VISTA_MAX_FILAS:
+        raise ErrorJob("La vista instantanea admite hasta %d filas; use el trabajo en segundo plano." % VISTA_MAX_FILAS, 400)
+    import csv
+    import io
+    cols = v["cols"]
+    filas = _filas_texto(cols, v["filas"], v["opciones"]["semilla"], v["filas"])
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=v["opciones"]["delimitador"], lineterminator="\n")
+    w.writerow([c.nombre for c in cols])
+    w.writerows(filas)
+    return {"columnas": _info_cols(cols, columnas), "filas": filas[:50], "total": v["filas"],
+            "csv": buf.getvalue(), "advertencias": avisos}
+
+
+def _info_cols(cols, saneadas):
+    return [{"name": c.nombre, "type": c.tipo_texto, "pii": (s.get("pii") if s.get("pii") and c.familia == "texto" else None)}
+            for c, s in zip(cols, saneadas)]
+
+
+def _filas_texto(cols, filas, semilla, maximo):
+    """Primeras `maximo` filas como texto (mismo generador por bloques que el trabajo)."""
+    out = []
+    for _b, _ini, listas in dt.iterar_bloques(cols, min(filas, maximo), semilla):
+        for i in range(len(listas[0])):
+            out.append([dt.valor_texto(c, listas[k][i]) for k, c in enumerate(cols)])
+    return out
+
+
 def estado(raiz, job):
     prog = _progreso(raiz, job)
     prog["archivos_info"] = []
     if prog.get("estado") == "completado":
         d = _dir_job(raiz, job)
+        prog["vista"] = _leer_json(os.path.join(d, "vista.json"))
         for n in prog.get("archivos") or []:
             try:
                 prog["archivos_info"].append({"nombre": n, "bytes": os.path.getsize(os.path.join(d, n))})
@@ -322,6 +403,8 @@ def atender(accion, data, plan, raiz):
         if accion == "datagen_tipos":
             return 200, {"ok": True, "limites": dt.limites(), "tipos": dt.TIPOS_CATALOGO,
                          "formatos": list(dt.FORMATOS_SALIDA)}
+        if accion == "datagen_vista":
+            return 200, dict(vista(data), ok=True)
         if accion == "datagen_iniciar":
             p = iniciar(plan, data, raiz)
             return 200, {"ok": True, "job": p["job"], "estado": p["estado"], "progreso": p}
@@ -385,6 +468,12 @@ def _worker(d):
                 guardar("error", archivos=[], mensaje="Se supero el tiempo maximo de %d s "
                         "(BNX_DATAGEN_MAX_SEG). Reduzca filas o formatos." % max_seg)
                 return 1
+            if hechas == 0:      # vista previa = primeras filas del primer bloque, tal como se escriben
+                _escribir_json(os.path.join(d, "vista.json"), {
+                    "columnas": [{"name": c.nombre, "type": c.tipo_texto,
+                                  "pii": (c.restricciones.get("pii") if c.familia == "texto" else None)} for c in v["cols"]],
+                    "filas": [[dt.valor_texto(c, listas[k][i]) for k, c in enumerate(v["cols"])]
+                              for i in range(min(VISTA_FILAS_JOB, len(listas[0])))]})
             salida.escribir_bloque(listas)
             hechas += len(listas[0])
             guardar("ejecutando", filas=hechas, pct=int(hechas * 100 / filas), bytes=salida.bytes_escritos())
