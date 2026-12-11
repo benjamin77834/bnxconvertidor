@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { LIBRARY_URL } from '../config'
 
-export default function GrafosPage({ theme, onLoadToCompiler }) {
+export default function GrafosPage({ theme, onLoadToCompiler, onIrMonitor }) {
   const t = theme || {}
   const [projects, setProjects] = useState([])
   const [selectedProject, setSelectedProject] = useState(null)
@@ -278,6 +278,9 @@ export default function GrafosPage({ theme, onLoadToCompiler }) {
   return (
     <div style={{ padding: 32, overflowY: 'auto', height: '100%', display: 'flex', flexDirection: 'column', gap: 20 }}>
       <style>{`@keyframes bnxspin2 { to { transform: rotate(360deg) } } @keyframes bnxpulse2 { 0%,100%{opacity:1} 50%{opacity:.5} }`}</style>
+      {onIrMonitor && (
+        <div><button onClick={onIrMonitor} style={{ padding: '6px 12px', borderRadius: 6, fontSize: 12, cursor: 'pointer', background: 'transparent', color: t.text || '#e2e8f0', border: `1px solid ${t.border || '#334155'}` }}>📈 Abrir Monitor (logs de ejecución) ↗</button></div>
+      )}
       {/* Overlay de "convirtiendo": COBOL/ALGOL grandes tardan varios segundos. */}
       {compiling && (
         <div style={{

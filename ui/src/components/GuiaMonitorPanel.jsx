@@ -31,13 +31,15 @@ export default function GuiaMonitorPanel({ t }) {
       }}>{open ? '▾' : '▸'} 📖 Cómo usar el Monitor (web y terminal)</button>
       {open && (
         <div style={{ marginTop: 6 }}>
-          <div style={h}>1. En esta página (web)</div>
+          <div style={h}>1. En esta página (web): menú principal → 📈 Monitor</div>
+          <p style={p}>El Monitor está en el menú principal y sirve igual para MLOps v2, el Orquestador y los Grafos. Desde el Orquestador, MLOps v2 y Grafos hay un botón «Abrir Monitor».</p>
           <ul style={ul}>
             <li><b>Clúster YARN:</b> lista tus aplicaciones (o todas), con estado, progreso y, al elegir una, el detalle con <code>Diagnostics</code>, recursos y sus logs de executors (con filtro «solo errores» y tope de líneas).</li>
-            <li><b>Logs de ejecución:</b> últimas 200 líneas de un log de MLOps, del Orquestador u otros; «Seguir» agrega solo líneas nuevas cada 2 s; los botones filtran por ERROR, Exception, Traceback, [diag-escritura], [limpieza], [cadena], [kernel] y [spark].</li>
+            <li><b>Logs de ejecución:</b> el filtro «Origen» (Todos / MLOps v2 / Orquestador / Grafos) limita la lista de logs; muestra las últimas 200 líneas de un log; «Seguir» agrega solo líneas nuevas cada 2 s; los botones filtran por ERROR, Exception, Traceback, [diag-escritura], [limpieza], [cadena], [kernel] y [spark].</li>
             <li><b>Resumen de la corrida:</b> estado de cada job o paso (OK/ERROR), la línea exacta del error y los <code>application_…</code> detectados, que abren su detalle en YARN.</li>
             <li><b>Terminar aplicación:</b> solo aparece si el servidor la habilita y la app es tuya; pide confirmación con id, nombre y usuario.</li>
           </ul>
+          <p style={p}>Origen «Grafos»: la conversión de un grafo no guarda un log propio. Solo se listan los <code>.log</code> que las ejecuciones de grafos convertidos dejan dentro de <code>output/</code>; si no hay ninguno, la lista queda vacía.</p>
           <p style={p}>Carpetas extra de logs (además de <code>output/</code>, <code>logs/</code> y las corridas del Orquestador). Defínelas antes de arrancar el portal; varias se separan con <code>:</code> (en Windows, <code>;</code>):</p>
           <Cmd t={t} texto="export BNX_MONITOR_DIRS=/<carpeta_de_logs>" />
           <p style={p}>El Monitor solo responde en el mismo equipo del portal. Si lo abres desde otro equipo, el servidor lo rechaza salvo que lo habilites al arrancar:</p>
@@ -60,6 +62,8 @@ export default function GuiaMonitorPanel({ t }) {
           <Cmd t={t} texto="python3 bnx_monitor.py log <carpeta_paquete>/logs/<AAAA_MM>/<archivo>.log --seguir --filtro ERROR --filtro '[kernel]'" />
           <p style={p}>Resumen de una corrida (jobs OK/ERROR y la línea exacta del error):</p>
           <Cmd t={t} texto="python3 bnx_monitor.py resumen <carpeta_paquete>/logs/<AAAA_MM>/<archivo>.log" />
+          <p style={p}>Listar solo los logs de un origen (<code>mlops</code>, <code>orquestador</code> o <code>grafos</code>):</p>
+          <Cmd t={t} texto="python3 bnx_monitor.py fuentes --origen grafos" />
           <p style={p}>Ver los logs disponibles y la ayuda: <code>python3 bnx_monitor.py fuentes</code>, <code>python3 bnx_monitor.py --help</code>. Terminar una app propia (pide confirmar; <code>--si</code> confirma sin preguntar):</p>
           <Cmd t={t} texto="BNX_MONITOR_PERMITIR_KILL=1 python3 bnx_monitor.py matar application_<marca>_<seq>" />
           <div style={h}>3. Errores comunes</div>

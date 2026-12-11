@@ -15,7 +15,7 @@ const VENDOR_PREPARE_URL = `${API_BASE}/vendor/prepare`
 const VENDOR_LOG_URL = `${API_BASE}/vendor/prepare/log`
 const DOWNLOAD_URL = (bank, extra) => `${API_BASE}/mlops/package/download?bank=${bank ? 1 : 0}&extra=${extra ? 1 : 0}`
 
-export default function MLOpsPackagePage({ theme, onEmulate }) {
+export default function MLOpsPackagePage({ theme, onEmulate, onIrMonitor }) {
   const t = theme || {}
   const [manifest, setManifest] = useState(null)
   const [bankLibs, setBankLibs] = useState(true)
@@ -892,6 +892,9 @@ export default function MLOpsPackagePage({ theme, onEmulate }) {
 
             {/* SIMULAR los jobs del paquete (terminal en vivo; el pivote siempre primero) */}
             {buildResult.edit_token && <SimularPanel t={t} apiBase={API_BASE} token={buildResult.edit_token} />}
+            {onIrMonitor && (
+              <button onClick={onIrMonitor} style={{ marginTop: 10, padding: '6px 12px', borderRadius: 6, fontSize: 12, cursor: 'pointer', background: 'transparent', color: t.text || '#e2e8f0', border: `1px solid ${t.border || '#334155'}` }}>📈 Abrir Monitor (YARN y logs) ↗</button>
+            )}
             <GuiaYarnPanel t={t} fuentes={(() => {
               // nombres REALES de --source: jobs del banco (run(kernel)) primero; si no hay, las fuentes convertidas
               const rep = (buildResult.report || []).filter(r => !r._meta && r.ok !== false && r.source)

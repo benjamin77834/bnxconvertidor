@@ -131,6 +131,15 @@ def _tipo_log(ruta):
     return "otro"
 
 
+ORIGENES = ("mlops", "orquestador", "grafos")
+def _origen_log(ruta, tipo):
+    """Origen del log: mlops, orquestador, grafos (ejecuciones de grafos convertidos que dejan su .log en output/) u otro."""
+    if tipo in ("mlops", "orquestador"):
+        return tipo
+    base = os.path.realpath(os.path.join(RAIZ, "output"))
+    if ruta.startswith(base + os.sep):
+        return "grafos"
+    return "otro"
 def fuentes_logs():
     """Logs encontrados en las carpetas permitidas, el mas reciente primero."""
     res = []
@@ -150,7 +159,7 @@ def fuentes_logs():
                 except (MonitorError, OSError):
                     continue
                 res.append({"ruta": p, "nombre": fn, "bytes": st.st_size, "mtime": st.st_mtime,
-                            "tipo": _tipo_log(p)})
+                            "tipo": _tipo_log(p), "origen": _origen_log(p, _tipo_log(p))})
                 if len(res) >= MAX_ARCHIVOS:
                     break
             if len(res) >= MAX_ARCHIVOS:
@@ -758,12 +767,14 @@ def _cmd_yarn_logs(a):
 
 def _cmd_fuentes(a):
     fs = fuentes_logs()
+    if a.origen:
+        fs = [f for f in fs if f["origen"] == a.origen]
     if not fs:
         print("No hay logs en las carpetas permitidas. Agregue carpetas con BNX_MONITOR_DIRS.")
         return 0
-    filas = [[f["tipo"], "%d" % f["bytes"], time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f["mtime"])), f["ruta"]]
+    filas = [[f["tipo"], f["origen"], "%d" % f["bytes"], time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f["mtime"])), f["ruta"]]
              for f in fs[:a.max]]
-    print("\n".join(_tabla(filas, ["TIPO", "BYTES", "MODIFICADO", "RUTA"])))
+    print("\n".join(_tabla(filas, ["TIPO", "ORIGEN", "BYTES", "MODIFICADO", "RUTA"])))
     if len(fs) > a.max:
         print("(%d mas; use --max)" % (len(fs) - a.max))
     return 0
@@ -854,6 +865,7 @@ def _parser():
     s.set_defaults(f=_cmd_yarn_logs)
     s = sp.add_parser("fuentes", help="logs encontrados en las carpetas permitidas")
     s.add_argument("--max", type=int, default=50)
+    s.add_argument("--origen", choices=ORIGENES, help="solo logs de ese origen: mlops, orquestador o grafos")
     s.set_defaults(f=_cmd_fuentes)
     s = sp.add_parser("log", help="ultimas lineas de un log; --seguir para tail -f")
     s.add_argument("ruta")

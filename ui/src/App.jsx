@@ -16,6 +16,7 @@ import GrafosPage from './components/GrafosPage'
 import OrquestadorPage from './components/OrquestadorPage'
 import MigracionGrafosPage from './components/MigracionGrafosPage'
 import PresentacionPage from './components/PresentacionPage'
+import MonitorPage from './components/MonitorPage'
 import BankLibsPage from './components/BankLibsPage'
 import EmulatorPage from './components/EmulatorPage'
 import ModelFrameworkPage from './components/ModelFrameworkPage'
@@ -1144,13 +1145,15 @@ export default function App() {
         ) : page === 'banklibs' ? (
           <BankLibsPage theme={t} />
         ) : page === 'orquestador' ? (
-          <OrquestadorPage theme={t} />
+          <OrquestadorPage theme={t} onIrMonitor={() => setPage('monitor')} />
         ) : page === 'migracion' ? (
           <MigracionGrafosPage theme={t} onIrOrquestador={() => setPage('orquestador')} />
+        ) : page === 'monitor' ? (
+          <MonitorPage theme={t} />
         ) : page === 'presentacion' ? (
           <PresentacionPage theme={t} />
         ) : page === 'grafos' ? (
-          <GrafosPage theme={t} onLoadToCompiler={(g) => {
+          <GrafosPage theme={t} onIrMonitor={() => setPage('monitor')} onLoadToCompiler={(g) => {
             setEditorMp(g.mp || '')
             setEditorXfr(g.xfr || '')
             if (g.pset) setEditorPset(g.pset)
@@ -1222,7 +1225,7 @@ export default function App() {
             setPage('datagen')
           }} />
         ) : page === 'mlops_pkg' ? (
-          <MLOpsPackagePage theme={t} onEmulate={(steps) => {
+          <MLOpsPackagePage theme={t} onIrMonitor={() => setPage('monitor')} onEmulate={(steps) => {
             // Mandar las fuentes del generador al Emulador MLOps.
             setMlopsEmuSteps(steps)
             setPage('mlops_emu')
