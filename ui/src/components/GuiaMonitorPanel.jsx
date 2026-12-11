@@ -1,7 +1,7 @@
 import { useState } from 'react'
-// Ayuda del Monitor (web y terminal). Estilo de GuiaYarnPanel.jsx. Cada comando de `texto="..."` lo valida
+// Ayuda del Monitor (web). Los comandos de terminal viven en TerminalMonitorCard.jsx. Estilo de GuiaYarnPanel.jsx. Cada comando de `texto="..."` (aqui y en TerminalMonitorCard.jsx) lo valida
 // tests/test_monitor_cli.py contra el argparse de tools/bnx_monitor.py. Sin datos del banco: solo placeholders < >.
-function Cmd({ t, texto }) {
+export function Cmd({ t, texto }) {
   const [ok, setOk] = useState(false)
   const copiar = () => {
     navigator.clipboard.writeText(texto).then(() => { setOk(true); setTimeout(() => setOk(false), 1500) }).catch(() => {})
@@ -28,14 +28,17 @@ export default function GuiaMonitorPanel({ t }) {
     <div style={{ marginTop: 4, borderTop: `1px solid ${t.border || '#334155'}`, paddingTop: 12 }}>
       <button onClick={() => setOpen(o => !o)} style={{
         background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontSize: 13, fontWeight: 700, color: t.text || '#e2e8f0',
-      }}>{open ? '▾' : '▸'} 📖 Cómo usar el Monitor (web y terminal)</button>
+      }}>{open ? '▾' : '▸'} 📖 Cómo usar el Monitor (web)</button>
       {open && (
         <div style={{ marginTop: 6 }}>
           <div style={h}>1. En esta página (web): menú principal → 📈 Monitor</div>
-          <p style={p}>El Monitor está en el menú principal y sirve igual para MLOps v2, el Orquestador y los Grafos. Desde el Orquestador, MLOps v2 y Grafos hay un botón «Abrir Monitor».</p>
+          <p style={p}>El Monitor está en el menú principal y sirve igual para MLOps v2, el Orquestador y los Grafos. Desde el Orquestador, MLOps v2 y Grafos hay un botón «Abrir Monitor». Para usarlo en la terminal del servidor, mira la tarjeta «💻 Monitor en terminal» de esta misma página.</p>
           <ul style={ul}>
-            <li><b>Clúster YARN:</b> lista tus aplicaciones (o todas), con estado, progreso y, al elegir una, el detalle con <code>Diagnostics</code>, recursos y sus logs de executors (con filtro «solo errores» y tope de líneas).</li>
-            <li><b>Logs de ejecución:</b> el filtro «Origen» (Todos / MLOps v2 / Orquestador / Grafos) limita la lista de logs; muestra las últimas 200 líneas de un log; «Seguir» agrega solo líneas nuevas cada 2 s; los botones filtran por ERROR, Exception, Traceback, [diag-escritura], [limpieza], [cadena], [kernel] y [spark].</li>
+            <li><b>Clúster YARN:</b> se actualiza cada 10 s por defecto (5, 10, 30 o 60 s; mínimo 5 s) y muestra «actualizado hace X s». Es más lento que los logs porque cada consulta ejecuta <code>yarn application -list</code>, que arranca una JVM y puede tardar varios segundos en el clúster; por eso nunca se solapan dos consultas y el servidor reutiliza el resultado 5 s entre navegadores. Lista tus aplicaciones (o todas), con estado, progreso y, al elegir una, el detalle con <code>Diagnostics</code>, recursos y sus logs de executors (con filtro «solo errores» y tope de líneas).</li>
+            <li><b>Actualización automática:</b> al abrir la página queda activa («Actualizar automáticamente»). El log elegido se sigue cada 2 s leyendo solo los bytes nuevos; la lista de logs y el resumen de la corrida también se refrescan cada 2 s, pero el resumen solo se vuelve a calcular si el archivo cambió. Se detiene sola cuando la pestaña del navegador está oculta y vuelve al regresar. El selector de intervalo (2, 3, 5 o 10 s) aplica a los logs.</li>
+            <li><b>Pausa al subir:</b> si subes con la rueda dentro del cuadro del log, ese log deja de avanzar para que puedas leer y aparece «hay líneas nuevas»; al volver al final (o con el botón «Ir al final») sigue en vivo.</li>
+            <li><b>Logs de ejecución:</b> el filtro «Origen» (Todos / MLOps v2 / Orquestador / Grafos) limita la lista de logs; muestra las últimas 200 líneas del log elegido; los botones filtran por ERROR, Exception, Traceback, [diag-escritura], [limpieza], [cadena], [kernel] y [spark].</li>
+            <li><b>Todos los logs (vista unida):</b> mezcla las líneas nuevas de todos los logs que cambiaron en los últimos 5, 15 o 60 minutos, cada una con el nombre de su log delante, con los mismos filtros y el mismo origen. Conserva las últimas 2000 líneas.</li>
             <li><b>Resumen de la corrida:</b> estado de cada job o paso (OK/ERROR), la línea exacta del error y los <code>application_…</code> detectados, que abren su detalle en YARN.</li>
             <li><b>Terminar aplicación:</b> solo aparece si el servidor la habilita y la app es tuya; pide confirmación con id, nombre y usuario.</li>
           </ul>
@@ -46,27 +49,7 @@ export default function GuiaMonitorPanel({ t }) {
           <Cmd t={t} texto="export BNX_PERMITIR_EJECUCION_REMOTA=1" />
           <p style={p}>Terminar aplicaciones está apagado por defecto. Para habilitarlo (solo apps del mismo usuario del portal) y reiniciar el portal:</p>
           <Cmd t={t} texto="export BNX_MONITOR_PERMITIR_KILL=1" />
-          <div style={h}>2. En la terminal del servidor</div>
-          <p style={p}>Usa el archivo único <code>tools/bnx_monitor.py</code> (solo Python 3.8+ estándar, sin instalar nada; funciona en bash y PowerShell). Cópialo al servidor o usa el <code>bnx_monitor.py</code> que ya viene en la raíz de cada paquete MLOps v2:</p>
-          <Cmd t={t} texto="scp tools/bnx_monitor.py <usuario>@<servidor>:~/" />
-          <p style={p}>Si no puedes copiar archivos, pega su contenido por partes en un archivo nuevo <code>bnx_monitor.py</code>. Ejemplos (desde cualquier carpeta; con el paquete: <code>cd &lt;carpeta_paquete&gt;</code>):</p>
-          <p style={p}>Listar tus aplicaciones YARN (<code>--todos</code> incluye las de otros usuarios):</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py yarn" />
-          <p style={p}>Refrescar la lista cada 10 segundos (Ctrl+C para salir):</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py yarn --watch 10" />
-          <p style={p}>Estado y Diagnostics de una aplicación (ID completo):</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py estado application_<marca>_<seq>" />
-          <p style={p}>Logs de executors, solo errores y con tope de líneas:</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py yarn-logs application_<marca>_<seq> --errores --max-lineas 200" />
-          <p style={p}>Seguir un log filtrando (se pueden repetir <code>--filtro</code>):</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py log <carpeta_paquete>/logs/<AAAA_MM>/<archivo>.log --seguir --filtro ERROR --filtro '[kernel]'" />
-          <p style={p}>Resumen de una corrida (jobs OK/ERROR y la línea exacta del error):</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py resumen <carpeta_paquete>/logs/<AAAA_MM>/<archivo>.log" />
-          <p style={p}>Listar solo los logs de un origen (<code>mlops</code>, <code>orquestador</code> o <code>grafos</code>):</p>
-          <Cmd t={t} texto="python3 bnx_monitor.py fuentes --origen grafos" />
-          <p style={p}>Ver los logs disponibles y la ayuda: <code>python3 bnx_monitor.py fuentes</code>, <code>python3 bnx_monitor.py --help</code>. Terminar una app propia (pide confirmar; <code>--si</code> confirma sin preguntar):</p>
-          <Cmd t={t} texto="BNX_MONITOR_PERMITIR_KILL=1 python3 bnx_monitor.py matar application_<marca>_<seq>" />
-          <div style={h}>3. Errores comunes</div>
+          <div style={h}>2. Errores comunes</div>
           <ul style={ul}>
             <li><b>«ID de aplicacion invalido»:</b> el id debe ir completo, <code>application_&lt;marca&gt;_&lt;seq&gt;</code> (por ejemplo <code>application_1700000000000_0001</code>). Cópialo de <code>yarn</code> o del resumen.</li>
             <li><b>«El comando yarn no esta disponible»:</b> esa máquina no tiene <code>yarn</code> en el PATH (no es un nodo borde). Los comandos de logs (<code>log</code>, <code>resumen</code>, <code>fuentes</code>) siguen funcionando.</li>

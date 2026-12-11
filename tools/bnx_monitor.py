@@ -9,6 +9,7 @@ UN SOLO ARCHIVO, solo libreria estandar de Python 3.8+: se copia a mano al servi
   python3 bnx_monitor.py yarn-logs <application_id> [--errores] [--max-lineas N]  yarn logs con filtro y tope
   python3 bnx_monitor.py fuentes                                                  logs en las carpetas permitidas
   python3 bnx_monitor.py log <ruta> [--filtro ERROR] [--seguir]                   ultimas lineas / seguir (tail -f)
+  python3 bnx_monitor.py todos [--origen mlops] [--seguir]                        vista unida de los logs que cambiaron
   python3 bnx_monitor.py resumen <ruta>                                           jobs OK/ERROR y linea exacta del error
   python3 bnx_monitor.py matar <application_id> [--si]                            solo con BNX_MONITOR_PERMITIR_KILL=1
   python3 bnx_monitor.py info                                                     yarn, usuario, kill y carpetas
@@ -68,6 +69,11 @@ MAX_ARCHIVOS = 500
 MAX_PROFUNDIDAD = 4
 TIMEOUT_YARN = 30
 TIMEOUT_YARN_LOGS = 60
+MAX_BYTES_TODOS = 512 * 1024      # tope de bytes leidos por respuesta en la vista unida
+MAX_BYTES_TODOS_ARCHIVO = 64 * 1024
+MAX_ARCHIVOS_TODOS = 40
+MAX_LINEAS_TODOS = 2000
+YARN_CACHE_SEG = 5                # el portal comparte el resultado de `yarn application -list` este tiempo
 ACCIONES_ESCRITURA = {"yarn_kill"}
 
 _MSG_NO_YARN = ("El comando yarn no esta disponible en esta maquina (no esta en el PATH). "
@@ -236,6 +242,44 @@ def leer_log(ruta, offset=None, ultimas=200, filtro=None, max_bytes=MAX_BYTES_LE
     return {"ok": True, "lineas": lineas, "offset": nuevo_offset, "bytes": size, "reiniciado": reiniciado}
 
 
+def leer_todos(origen=None, minutos=10, filtro=None, cursores=None, max_lineas=500, inicial=20):
+    """Vista unida: lineas nuevas de los logs (de las carpetas permitidas) modificados en los ultimos `minutos`.
+    `cursores` {ruta: offset} lo devuelve la llamada anterior; un log sin cursor entrega sus ultimas `inicial` lineas.
+    Cada linea lleva el prefijo '[nombre] '. Lee a lo sumo MAX_BYTES_TODOS por llamada."""
+    if origen and origen not in ORIGENES + ("otro",):
+        raise MonitorError("Origen no valido: %s" % str(origen)[:30], 400)
+    terminos = _terminos_filtro(filtro)  # valida el filtro una vez
+    minutos = max(1, min(int(minutos or 10), 24 * 60))
+    max_lineas = max(1, min(int(max_lineas or 500), MAX_LINEAS_TODOS))
+    cursores = cursores if isinstance(cursores, dict) else {}
+    limite = time.time() - minutos * 60
+    fs = [f for f in fuentes_logs() if f["mtime"] >= limite and (not origen or f["origen"] == origen)]
+    fs = sorted(fs[:MAX_ARCHIVOS_TODOS], key=lambda f: f["mtime"])
+    nuevos, lineas, presupuesto = {}, [], MAX_BYTES_TODOS
+    for f in fs:
+        ruta = f["ruta"]
+        cur = cursores.get(ruta)
+        try:
+            cur = None if cur is None else max(0, int(cur))
+        except (TypeError, ValueError):
+            cur = None
+        if cur is not None and cur == f["bytes"]:
+            nuevos[ruta] = cur
+            continue
+        if presupuesto <= 0:
+            if cur is not None:
+                nuevos[ruta] = cur  # se atiende en la proxima llamada
+            continue
+        try:
+            r = leer_log(ruta, offset=cur, ultimas=inicial, filtro=terminos and [t for t in terminos] or None,
+                         max_bytes=min(MAX_BYTES_TODOS_ARCHIVO, presupuesto))
+        except (MonitorError, OSError):
+            continue
+        presupuesto -= max(1, r["offset"] - (cur or 0)) if cur is not None else MAX_BYTES_TODOS_ARCHIVO
+        nuevos[ruta] = r["offset"]
+        pref = "[%s] " % f["nombre"]
+        lineas.extend(pref + ln for ln in r["lineas"])
+    return {"ok": True, "lineas": lineas[-max_lineas:], "cursores": nuevos, "archivos": len(fs)}
 # ---------------------------------------------------------------- resumen
 def _leer_texto_resumen(p):
     size = os.path.getsize(p)
@@ -348,8 +392,21 @@ def _resumen_orquestador(texto):
     return estado, jobs, error_final
 
 
+_RESUMEN_CACHE = collections.OrderedDict()   # ruta -> (firma, resultado)
 def resumen_log(ruta):
+    """Resumen de un log. Solo se vuelve a analizar si el archivo cambio (mtime/tamano): sirve para refrescar cada 2 s."""
     p = ruta_segura(ruta)
+    st = os.stat(p)
+    firma = (st.st_mtime, st.st_size)
+    hit = _RESUMEN_CACHE.get(p)
+    if hit and hit[0] == firma:
+        return dict(hit[1])
+    res = _resumen_log_sin_cache(p)
+    _RESUMEN_CACHE[p] = (firma, res)
+    while len(_RESUMEN_CACHE) > 64:
+        _RESUMEN_CACHE.popitem(last=False)
+    return dict(res)
+def _resumen_log_sin_cache(p):
     texto = _leer_texto_resumen(p)
     app_ids = sorted(set(re.findall(r"application_\d{10,16}_\d{3,8}", texto)))
     tipo = _tipo_log(p)
@@ -428,7 +485,11 @@ def yarn_info():
             "carpetas": carpetas_permitidas()}
 
 
-def yarn_apps(estados=None, solo_mios=False):
+_YARN_CACHE = {}
+_YARN_LOCK = threading.Lock()
+def yarn_apps(estados=None, solo_mios=False, ttl=0):
+    """Lista de apps. Con ttl>0 reutiliza durante ttl segundos el ultimo `yarn application -list` de los mismos
+    estados; el candado impide dos llamadas yarn simultaneas (la segunda espera y usa el resultado de la primera)."""
     lista = estados if isinstance(estados, (list, tuple)) else str(estados or "RUNNING,ACCEPTED,SUBMITTED").split(",")
     lista = [e.strip().upper() for e in lista if str(e).strip()]
     for e in lista:
@@ -436,24 +497,29 @@ def yarn_apps(estados=None, solo_mios=False):
             raise MonitorError("Estado YARN no valido: %s (use %s)" % (e[:30], ", ".join(ESTADOS_YARN)), 400)
     if not lista:
         raise MonitorError("Indique al menos un estado YARN.", 400)
-    r = _correr_yarn(["application", "-list", "-appStates", ",".join(lista)], TIMEOUT_YARN)
-    _verificar_yarn(r)
+    clave = tuple(lista)
+    with _YARN_LOCK:
+        hit = _YARN_CACHE.get(clave)
+        if ttl > 0 and hit and time.time() - hit[0] < ttl:
+            t0, todas = hit
+        else:
+            r = _correr_yarn(["application", "-list", "-appStates", ",".join(lista)], TIMEOUT_YARN)
+            _verificar_yarn(r)
+            todas = []
+            for ln in r.stdout.splitlines():
+                t = ln.strip()
+                if not t.startswith("application_"):
+                    continue
+                c = [x.strip() for x in (ln.split("\t") if "\t" in ln else re.split(r"\s{2,}", t))]
+                c += [""] * (9 - len(c))
+                todas.append({"id": c[0], "nombre": c[1], "tipo": c[2], "usuario": c[3], "cola": c[4], "estado": c[5],
+                              "estado_final": c[6], "progreso": c[7], "url": c[8]})
+            t0 = time.time()
+            _YARN_CACHE[clave] = (t0, todas)
     yo = getpass.getuser()
-    apps = []
-    for ln in r.stdout.splitlines():
-        t = ln.strip()
-        if not t.startswith("application_"):
-            continue
-        c = [x.strip() for x in (ln.split("\t") if "\t" in ln else re.split(r"\s{2,}", t))]
-        c += [""] * (9 - len(c))
-        app = {"id": c[0], "nombre": c[1], "tipo": c[2], "usuario": c[3], "cola": c[4], "estado": c[5],
-               "estado_final": c[6], "progreso": c[7], "url": c[8]}
-        if solo_mios and app["usuario"] != yo:
-            continue
-        apps.append(app)
-    return {"ok": True, "yarn_disponible": True, "apps": apps, "usuario": yo}
-
-
+    apps = [dict(a) for a in todas if not solo_mios or a["usuario"] == yo]
+    return {"ok": True, "yarn_disponible": True, "apps": apps, "usuario": yo,
+            "actualizado": t0, "edad": round(max(0.0, time.time() - t0), 1)}
 _CLAVES_STATUS = collections.OrderedDict([
     ("Application-Id", "id"), ("Application-Name", "nombre"), ("Application-Type", "tipo"), ("User", "usuario"),
     ("Queue", "cola"), ("Application Priority", "prioridad"), ("Start-Time", "inicio"), ("Finish-Time", "fin"),
@@ -622,6 +688,15 @@ def handle(action, data):
                                  filtro=data.get("filtro") or None)
         if action == "resumen":
             return 200, resumen_log(data.get("ruta"))
+        if action == "todos":
+            cur = data.get("cursores")
+            if isinstance(cur, str):
+                try:
+                    cur = json.loads(cur)
+                except ValueError:
+                    cur = {}
+            return 200, leer_todos(data.get("origen") or None, _int(data.get("minutos"), 10, 1, 1440),
+                                   data.get("filtro") or None, cur, _int(data.get("max_lineas"), 500, 1, MAX_LINEAS_TODOS))
         if action == "descargar":
             p = ruta_segura(data.get("ruta"))
             if os.path.getsize(p) > MAX_BYTES_DESCARGA:
@@ -631,7 +706,8 @@ def handle(action, data):
             return 200, {"ok": True, "binario": (cont, os.path.basename(p), "text/plain")}
         app_id = data.get("app_id") or data.get("id")
         if action == "yarn_apps":
-            return 200, yarn_apps(data.get("estados"), _bool(data.get("solo_mios")))
+            return 200, yarn_apps(data.get("estados"), _bool(data.get("solo_mios")),
+                                  ttl=0 if _bool(data.get("fresco")) else YARN_CACHE_SEG)
         if action == "yarn_estado":
             return 200, yarn_estado(app_id)
         if action == "yarn_logs":
@@ -803,6 +879,24 @@ def _cmd_log(a):
         off = r["offset"]
 
 
+def _cmd_todos(a):
+    filtro = a.filtro or None
+    cur, ciclo, primera = None, 0, True
+    while True:
+        r = leer_todos(a.origen, a.minutos, filtro, cur, max_lineas=a.lineas)
+        if primera and not r["archivos"]:
+            print("Ningun log cambio en los ultimos %d min%s." % (a.minutos, " (origen %s)" % a.origen if a.origen else ""))
+        primera = False
+        for ln in r["lineas"]:
+            print(_color_linea(ln))
+        sys.stdout.flush()
+        cur = r["cursores"]
+        if not a.seguir:
+            return 0
+        ciclo += 1
+        if a.ciclos and ciclo >= a.ciclos:
+            return 0
+        time.sleep(a.intervalo)
 def _cmd_resumen(a):
     r = resumen_log(a.ruta)
     print("Tipo: %s   Estado: %s" % (r["tipo"], _color_estado(_ESTADO_TXT.get(r["estado"], r["estado"]))))
@@ -876,6 +970,16 @@ def _parser():
     s.add_argument("--intervalo", type=float, default=2.0, help="segundos entre lecturas con --seguir")
     s.add_argument("--ciclos", type=int, default=0, help="con --seguir: terminar tras N lecturas (0 = hasta Ctrl+C)")
     s.set_defaults(f=_cmd_log)
+    s = sp.add_parser("todos", help="vista unida: lineas nuevas de todos los logs que cambiaron en los ultimos N minutos")
+    s.add_argument("--origen", choices=ORIGENES, help="solo logs de ese origen: mlops, orquestador o grafos")
+    s.add_argument("--minutos", type=int, default=10, help="logs modificados en los ultimos N minutos (10)")
+    s.add_argument("-n", "--lineas", type=int, default=50, help="tope de lineas por lectura")
+    s.add_argument("--filtro", action="append", help="repetible: ERROR, Exception, Traceback, [diag-escritura], "
+                   "[limpieza], [cadena], [kernel], [spark] o texto libre")
+    s.add_argument("--seguir", action="store_true", help="seguir hasta Ctrl+C")
+    s.add_argument("--intervalo", type=float, default=2.0, help="segundos entre lecturas con --seguir")
+    s.add_argument("--ciclos", type=int, default=0, help="con --seguir: terminar tras N lecturas (0 = hasta Ctrl+C)")
+    s.set_defaults(f=_cmd_todos)
     s = sp.add_parser("resumen", help="estado por job/paso y linea exacta del error de un log")
     s.add_argument("ruta")
     s.set_defaults(f=_cmd_resumen)

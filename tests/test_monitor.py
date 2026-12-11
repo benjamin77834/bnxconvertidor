@@ -82,6 +82,13 @@ exit 0
 """
 
 
+@pytest.fixture(autouse=True)
+def _sin_cache_del_monitor():
+    mon._YARN_CACHE.clear()
+    mon._RESUMEN_CACHE.clear()
+    yield
+    mon._YARN_CACHE.clear()
+    mon._RESUMEN_CACHE.clear()
 @pytest.fixture
 def fake_yarn(tmp_path, monkeypatch):
     b = tmp_path / "bin"
@@ -379,3 +386,103 @@ def test_carpetas_por_defecto_y_tipos(tmp_path, monkeypatch):
     tipos = {f["nombre"]: f["tipo"] for f in mon.fuentes_logs()}
     assert tipos == {"20240101-000000-abc123.log": "orquestador", "bnx_modelo_job_05_10_11_12.log": "mlops",
                      "cadena.log": "otro"}
+
+# ------------------------------------------------------------------ refresco cada 2 s: tail por offset, cache, vista unida
+def test_tail_offset_con_tope_de_bytes_no_lee_todo(carpeta):
+    p = carpeta / "g.log"
+    p.write_text("".join("linea %05d\n" % i for i in range(20000)))  # ~220 KB
+    r0 = mon.leer_log(str(p), ultimas=2)
+    assert r0["lineas"] == ["linea 19998", "linea 19999"]
+    with open(p, "a") as f:
+        f.write("nueva 1\nnueva 2\n")
+    r = mon.leer_log(str(p), offset=r0["offset"])
+    assert r["lineas"] == ["nueva 1", "nueva 2"] and r["offset"] == p.stat().st_size
+    # desde el inicio: una respuesta nunca pasa del tope de bytes; el offset avanza para pedir el resto
+    r1 = mon.leer_log(str(p), offset=0, max_bytes=2048)
+    assert r1["offset"] <= 2048 and len(r1["lineas"]) == r1["offset"] // 12 and r1["lineas"][0] == "linea 00000"
+    r2 = mon.leer_log(str(p), offset=r1["offset"], max_bytes=2048)
+    assert r2["lineas"][0] == "linea %05d" % len(r1["lineas"])
+    # sin offset solo se leen los ultimos bytes aunque el archivo sea grande
+    with mock.patch.object(mon, "MAX_BYTES_LECTURA", 1024):
+        r3 = mon.leer_log(str(p))
+        assert len(r3["lineas"]) <= 1024 // 12 + 1 and r3["lineas"][-1] == "nueva 2"
+def test_resumen_solo_reanaliza_si_el_archivo_cambia(carpeta):
+    p = carpeta / "bnx_m_job_01_02_03_04.log"
+    p.write_text(MLOPS)
+    with mock.patch.object(mon, "_resumen_log_sin_cache", wraps=mon._resumen_log_sin_cache) as m:
+        a = mon.resumen_log(str(p))
+        b = mon.resumen_log(str(p))
+        assert m.call_count == 1 and a == b
+        with open(p, "a") as f:
+            f.write("[kernel] FIN OK job_c en 1.0 s | log: /tmp/x/job_c.log\n")
+        c = mon.resumen_log(str(p))
+        assert m.call_count == 2 and c != a
+@sin_yarn
+def test_yarn_apps_cache_y_sin_llamadas_solapadas(fake_yarn):
+    st, r = mon.handle("yarn_apps", {})
+    st, r2 = mon.handle("yarn_apps", {"solo_mios": "1"})
+    assert len(_invocaciones(fake_yarn)) == 1 and len(r2["apps"]) == 2 and r2["edad"] >= 0 and r2["actualizado"] == r["actualizado"]
+    mon.handle("yarn_apps", {"estados": "FAILED"})            # otros estados: otra consulta
+    assert len(_invocaciones(fake_yarn)) == 2
+    mon.handle("yarn_apps", {"fresco": "1"})                  # fresco ignora el cache
+    assert len(_invocaciones(fake_yarn)) == 3
+    with mock.patch.object(mon, "YARN_CACHE_SEG", 0):         # cache vencido: consulta de nuevo
+        mon.handle("yarn_apps", {})
+    assert len(_invocaciones(fake_yarn)) == 4
+    # 6 peticiones simultaneas de un portal con varios navegadores: una sola llamada a yarn
+    mon._YARN_CACHE.clear()
+    antes = len(_invocaciones(fake_yarn))
+    hilos = [threading.Thread(target=mon.handle, args=("yarn_apps", {})) for _ in range(6)]
+    [h.start() for h in hilos]
+    [h.join() for h in hilos]
+    assert len(_invocaciones(fake_yarn)) == antes + 1
+def test_todos_vista_unida_filtros_y_origen(carpeta, tmp_path, monkeypatch):
+    monkeypatch.setattr(mon, "carpetas_permitidas", lambda: [os.path.realpath(str(carpeta))])
+    import time as _t
+    a = carpeta / "a.log"
+    b = carpeta / "b.log"
+    viejo = carpeta / "viejo.log"
+    a.write_text("INFO a1\nERROR a2\n")
+    b.write_text("[kernel] b1\nINFO b2\n")
+    viejo.write_text("ERROR viejo\n")
+    os.utime(str(viejo), (_t.time() - 7200, _t.time() - 7200))
+    r = mon.leer_todos(minutos=10)
+    assert r["archivos"] == 2 and sorted(r["lineas"]) == ["[a.log] ERROR a2", "[a.log] INFO a1", "[b.log] INFO b2", "[b.log] [kernel] b1"]
+    assert not any("viejo" in ln for ln in r["lineas"])
+    # incremental con cursores: solo lo nuevo, con prefijo
+    with open(a, "a") as f:
+        f.write("ERROR a3\n")
+    r2 = mon.leer_todos(minutos=10, cursores=r["cursores"])
+    assert r2["lineas"] == ["[a.log] ERROR a3"]
+    assert mon.leer_todos(minutos=10, cursores=r2["cursores"])["lineas"] == []
+    # filtros
+    assert mon.leer_todos(minutos=10, filtro="ERROR")["lineas"] == ["[a.log] ERROR a2", "[a.log] ERROR a3"]
+    assert sorted(mon.leer_todos(minutos=10, filtro="ERROR,[kernel]")["lineas"]) == \
+        ["[a.log] ERROR a2", "[a.log] ERROR a3", "[b.log] [kernel] b1"]
+    # origen: estos logs son 'otro'; un origen distinto no devuelve nada
+    assert mon.leer_todos(origen="mlops", minutos=10)["lineas"] == []
+    assert mon.leer_todos(origen="otro", minutos=10)["archivos"] == 2
+    with pytest.raises(mon.MonitorError):
+        mon.leer_todos(origen="x;rm")
+    # tope de lineas
+    assert len(mon.leer_todos(minutos=10, max_lineas=2)["lineas"]) == 2
+def test_todos_respeta_whitelist_y_cursores_ajenos(carpeta, tmp_path, monkeypatch):
+    monkeypatch.setattr(mon, "carpetas_permitidas", lambda: [os.path.realpath(str(carpeta))])
+    fuera = tmp_path / "fuera"
+    fuera.mkdir()
+    (fuera / "secreto.log").write_text("ERROR secreto\n")
+    (carpeta / "ok.log").write_text("ERROR ok\n")
+    r = mon.leer_todos(minutos=10, cursores={str(fuera / "secreto.log"): 0})
+    assert r["lineas"] == ["[ok.log] ERROR ok"] and str(fuera / "secreto.log") not in r["cursores"]
+    st, r = mon.handle("todos", {"minutos": "10", "cursores": json.dumps({str(fuera / "secreto.log"): 0})})
+    assert st == 200 and all("secreto" not in ln for ln in r["lineas"])
+    assert mon.handle("todos", {"origen": "zzz"})[0] == 400
+def test_todos_por_http_y_guarda_local(srv, carpeta, monkeypatch):
+    import serve_ui
+    monkeypatch.setattr(mon, "carpetas_permitidas", lambda: [os.path.realpath(str(carpeta))])
+    (carpeta / "h.log").write_text("ERROR h\n")
+    st, b = _http(srv + "/api/monitor/todos", "POST", {"minutos": 10, "filtro": "ERROR"})
+    assert st == 200 and json.loads(b)["lineas"] == ["[h.log] ERROR h"]
+    with mock.patch.object(serve_ui.BNXHandler, "_orq_local_only", return_value="solo local"):
+        st, b = _http(srv + "/api/monitor/todos", "POST", {})
+        assert st == 403 and json.loads(b) == {"ok": False, "error": "solo local"}

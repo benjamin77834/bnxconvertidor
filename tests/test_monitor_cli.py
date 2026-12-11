@@ -294,12 +294,44 @@ def test_ejecucion_normal_con_site_y_sin_color_en_pipe(entorno):
     assert r.stdout == "ERROR b\n" and "\033" not in r.stdout
 
 
+def test_seguir_intervalo_por_defecto_2s():
+    from src import monitor as mon
+    p = mon._parser()
+    assert p.parse_args(["log", "x", "--seguir"]).intervalo == 2.0
+    assert p.parse_args(["todos", "--seguir"]).intervalo == 2.0
+def test_todos_cli_origen_filtro_y_seguir(entorno, tmp_path):
+    vacio = tmp_path / "tmp_vacio"
+    vacio.mkdir()
+    entorno["env"].update(TMPDIR=str(vacio), TEMP=str(vacio), TMP=str(vacio))  # sin bnx_runs reales
+    a = entorno["logs"] / "a.log"
+    a.write_text("INFO a1\nERROR a2\n")
+    r = cli(entorno, "todos", "--filtro", "ERROR")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == ["[a.log] ERROR a2"]
+    r = cli(entorno, "todos", "--origen", "mlops")
+    assert r.returncode == 0 and "Ningun log cambio" in r.stdout
+    cmd = [sys.executable, "-I", "-S", entorno["script"], "todos", "--seguir", "--intervalo", "0.3", "--filtro", "ERROR"]
+    proc = subprocess.Popen(cmd, cwd=entorno["cwd"], env=entorno["env"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True)
+    import time
+    time.sleep(1.0)
+    with open(str(a), "a") as f:
+        f.write("INFO x\nERROR nuevo\n")
+    time.sleep(1.2)
+    proc.terminate()
+    out, _ = proc.communicate(timeout=30)
+    assert out.splitlines() == ["[a.log] ERROR a2", "[a.log] ERROR nuevo"]
 # ------------------------------------------------------------------ ayuda de la pagina
 def test_comandos_del_panel_de_ayuda_los_acepta_la_cli():
     import re
     import shlex
     from src import monitor as mon
-    jsx = open(os.path.join(ROOT, "ui", "src", "components", "GuiaMonitorPanel.jsx"), encoding="utf-8").read()
+    comp = os.path.join(ROOT, "ui", "src", "components")
+    jsx = open(os.path.join(comp, "GuiaMonitorPanel.jsx"), encoding="utf-8").read()
+    tarjeta = open(os.path.join(comp, "TerminalMonitorCard.jsx"), encoding="utf-8").read()
+    assert "<TerminalMonitorCard" in open(os.path.join(comp, "MonitorPage.jsx"), encoding="utf-8").read()
+    assert "nohup" in tarjeta and "tail -f" in tarjeta and "$env:BNX_MONITOR_DIRS" in tarjeta and "export BNX_MONITOR_DIRS" in tarjeta
+    jsx = jsx + "\n" + tarjeta
     assert "BNX_MONITOR_DIRS" in jsx and "BNX_PERMITIR_EJECUCION_REMOTA=1" in jsx and "BNX_MONITOR_PERMITIR_KILL=1" in jsx
     cmds = re.findall(r'texto="([^"]+)"', jsx)
     propios = [c for c in cmds if "bnx_monitor.py" in c and not c.startswith("scp ")]
@@ -307,12 +339,16 @@ def test_comandos_del_panel_de_ayuda_los_acepta_la_cli():
     for c in propios:
         c = re.sub(r"application_<[^>]+>_<[^>]+>", APP_OK, c)
         c = re.sub(r"<[^>]+>", "x", c)
+        c = re.sub(r"\s+(2?>\s*\S+.*|&)$", "", c)             # redireccion y '&' de nohup: no son de la CLI
         toks = shlex.split(c)
         while "=" in toks[0] and not toks[0].startswith("-"):
             toks.pop(0)                                   # VAR=valor delante del comando
-        assert toks[:2] == ["python3", "bnx_monitor.py"], c
+        if toks[0] == "nohup":
+            toks.pop(0)
+        assert toks[:2] in (["python3", "bnx_monitor.py"], ["python", "bnx_monitor.py"]), c
         a = mon._parser().parse_args(toks[2:])            # SystemExit si la sintaxis no existe
         assert a.f
         subs.add(toks[2])
-    assert len(propios) >= 6 and {"yarn", "estado", "yarn-logs", "log", "resumen", "matar"} <= subs
+    assert len(propios) >= 6 and {"yarn", "estado", "yarn-logs", "fuentes", "info", "log", "resumen", "matar"} <= subs
+    assert "todos" in subs
     assert "yarn --watch 10" in " ".join(propios)
