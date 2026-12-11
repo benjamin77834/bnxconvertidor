@@ -1617,6 +1617,9 @@ if [ -n "$CLUSTER_SUBMIT" ]; then
   # Se pueden ajustar con BNX_SPARK_CONF="k=v;k2=v2" y BNX_DRIVER_MEMORY=8g.
   CONF_ARGS=()
   if [ -f bnx_sparkconf.py ]; then
+    # nombre / cola / tags de la app en YARN (BNX_APP_NAME, BNX_YARN_QUEUE, BNX_YARN_TAGS o --app-name / --yarn-queue):
+    # modelo/job/cohort/env y los flags quedan en el entorno para el probe de abajo y para main.py.
+    eval "$(python bnx_sparkconf.py --modo meta -- "$@" 2>/dev/null)" || true
     python bnx_sparkconf.py --modo cluster --out .bnx_spark_conf.properties -- "$@" \
       || echo "[run.sh] AVISO: no se pudo calcular la conf de recursos; se usa la del cluster." >&2
     if [ -f .bnx_spark_conf.properties ]; then
@@ -1871,7 +1874,13 @@ def recomendacion(res, minor_driver=None):
     return out
 def main():
     from pyspark.sql import SparkSession
-    spark = SparkSession.builder.appName("bnx_probe_workers").getOrCreate()
+    b = SparkSession.builder.appName("bnx_probe_workers")
+    try:   # nombre/cola/tags de YARN: MLOps_..._probe_workers (que no se confunda con el job real)
+        import bnx_sparkconf as _b
+        b = _b.aplicar_a_builder(b, sufijo="probe_workers")
+    except Exception:
+        pass
+    spark = b.getOrCreate()
     sc = spark.sparkContext
     print("[probe_workers] DRIVER: %s (Python %d.%d) master=%s" % (sys.executable, sys.version_info[0], sys.version_info[1], sc.master))
     try:
@@ -2160,6 +2169,7 @@ import bnx_sparkconf as _bs   # conf de Spark, demo/real, tabla de tiempos (raiz
 
 # Tiempos por fuente/job para la tabla final (etapa, nombre, seg, particiones, archivos, filas, estado).
 _TIEMPOS = []
+_YARN_BANK = {}   # spark.app.name del banco (spark.json/cfg), para mostrar el origen del nombre de la app
 
 # Jobs del banco (def run(kernel)) y alias de los nombres viejos (job, job_2...) -> nombre por ruta.
 KERNEL = getattr(_router, "KERNEL", {})
@@ -3278,13 +3288,53 @@ def _kernel_entorno(args, settings_dir, real_settings, env, fid, model, job):
         sh = os.environ.get("SPARK_HOME")
         pylib = os.path.join(sh, "python", "lib") if sh and os.path.isdir(os.path.join(sh, "python", "lib")) \
             else os.path.dirname(os.path.dirname(os.path.abspath(sys.modules["pyspark"].__file__)))
+    # Nombre de la app en YARN (el Kernel del banco lo lee de APP_NAME): BNX_APP_NAME/--app-name > spark.app.name
+    # del spark.json del banco > MLOps_<modelo>_<job>_<cohort>_<env>. 'app' queda para el nombre del log.
+    os.environ.update({"BNX_META_MODELO": model or "", "BNX_META_JOB": job or "", "BNX_META_ENV": env or ""})
+    try:
+        _bank_conf = _bs.leer_spark_json(settings_dir, env, model)[0] if settings_dir else {}
+    except Exception:
+        _bank_conf = {}
+    _YARN_BANK.clear()
+    _YARN_BANK.update(_bank_conf)
+    yarn_app = _bs.nombre_app(_bs.meta_desde_env(), os.environ, _bank_conf)[0]
     os.environ.update({
         "FID": fid, "ENV": env, "MODEL": model or "", "JOB": job, "JOB_NAME": job,
-        "APP_NAME": app, "BIN_PATH": bin_path, "CONF_PATH": settings_dir,
+        "APP_NAME": yarn_app, "BIN_PATH": bin_path, "CONF_PATH": settings_dir,
         "ROOT_LOCAL": root_local, "LOG_FILE_PATH": log_file, "PYLIB": pylib})
     return log_file
 
 
+def _yarn_flags(args):
+    """--app-name / --yarn-queue mandan sobre BNX_APP_NAME / BNX_YARN_QUEUE; modelo/job/cohort/env
+    de la corrida quedan en BNX_META_* (nombre y tags de la app en YARN)."""
+    if getattr(args, "app_name", None):
+        os.environ["BNX_APP_NAME"], os.environ["BNX_APP_NAME_ORIGEN"] = args.app_name, "--app-name"
+    if getattr(args, "yarn_queue", None):
+        os.environ["BNX_YARN_QUEUE"], os.environ["BNX_YARN_QUEUE_ORIGEN"] = args.yarn_queue, "--yarn-queue"
+    for k, v in (("MODELO", getattr(args, "cadena", None)), ("JOB", getattr(args, "source", None)),
+                 ("COHORT", getattr(args, "cohort", None)), ("ENV", getattr(args, "env", None))):
+        if v:
+            os.environ["BNX_META_" + k] = str(v)
+    if os.environ.get("BNX_CLUSTER_SPARK") == "1":
+        try:
+            _bs.instalar_builder()   # impone cola/nombre/tags tambien sobre la sesion que crea el Kernel del banco
+        except Exception as e:
+            print("[yarn] aviso: no se pudo instalar el nombre/cola/tags de YARN (%s: %s)" % (type(e).__name__, str(e)[:100]))
+def _yarn_imprimir(sc=None, previas=False):
+    """[yarn] nombre/tags y como buscarlos (previas) o applicationId, cola, UI y URL del ResourceManager."""
+    if os.environ.get("BNX_CLUSTER_SPARK") != "1":
+        return
+    try:
+        if previas:
+            lineas = _bs.lineas_previas(_bs.meta_desde_env(), os.environ, _YARN_BANK)
+        else:
+            sc = sc or SparkSession.getActiveSession().sparkContext
+            lineas = _bs.lineas_app(sc)
+        for l in lineas:
+            print(l)
+    except Exception as e:
+        print("[yarn] aviso: no se pudo leer la app de YARN (%s: %s)" % (type(e).__name__, str(e)[:100]))
 def _kernel_lanzar(entry, env, fid, cohort, verbose):
     """Construye el Kernel como el main.py del banco y llama modulo.run(kernel)."""
     model, job = entry.get("model") or "", entry.get("job") or ""
@@ -3499,6 +3549,8 @@ def _kernel_main(args, nombres, correr_agg=False):
             log_file = _kernel_entorno(args, settings_dir, not (demo and settings_dir_demo),
                                        env, fid, e.get("model"), e.get("job") or n)
             os.environ["BNX_JOB_ID"] = n    # nombre del job para los mensajes de bank_compat (rps_datapull)
+            os.environ["BNX_META_COHORT"] = str(cohort)
+            _yarn_imprimir(previas=True)
             if _bg is not None and not demo:
                 for _a in _avisos_real:
                     _bg.escribir_log(_a, log_file)
@@ -3534,6 +3586,7 @@ def _kernel_main(args, nombres, correr_agg=False):
             dt = time.time() - t0
             print("[kernel] FIN OK %s en %.1f s | log: %s%s" % (
                 n, dt, log_file, "" if ret is None else " | retorno: %r" % (ret,)))
+            _yarn_imprimir()
             ok += 1
             _mon_fin(n, "OK")
             resumen.append((n, "OK", dt, ""))
@@ -3571,6 +3624,7 @@ def _kernel_main(args, nombres, correr_agg=False):
                 print("         traceback (corto): %s" % cola[:900])
             if log_file:
                 print("         log: %s" % log_file)
+            _yarn_imprimir()
             fail += 1
             fallidos.add(n)
             _mon_fin(n, "ERROR")
@@ -3624,7 +3678,12 @@ def main():
     ap.add_argument("--continuar-si-falla", dest="continuar_si_falla", action="store_true",
                     help="jobs de kernel: si uno falla, seguir con los demas (por defecto se detiene)")
     ap.add_argument("--verbose", action="store_true", help="jobs de kernel: log extendido (-v del banco)")
+    ap.add_argument("--app-name", dest="app_name", metavar="NOMBRE",
+                    help="YARN: nombre de la app (admite {modelo} {job} {cohort} {env}); gana sobre BNX_APP_NAME y el spark.json")
+    ap.add_argument("--yarn-queue", dest="yarn_queue", metavar="COLA",
+                    help="YARN: cola; gana sobre BNX_YARN_QUEUE y el spark.json del banco")
     args = ap.parse_args()
+    _yarn_flags(args)
     # Jobs del banco (def run(kernel)): los corre el runner con toolbox.kernel.Kernel.
     kernel_sel, correr_agg = _kernel_seleccion(args)
     kernel_rc = 0
@@ -3648,7 +3707,11 @@ def main():
     cluster = os.environ.get("BNX_CLUSTER_SPARK") == "1"
     base_remota = False
     _python_executors_seguro()
-    builder = SparkSession.builder.appName(scfg_spark.get("app_name", "framework_mlops_v2"))
+    _YARN_BANK["spark.app.name"] = scfg_spark.get("app_name")
+    _yarn_app = _bs.nombre_app(_bs.meta_desde_env(), os.environ, _YARN_BANK)[0]
+    builder = SparkSession.builder.appName(_yarn_app if cluster else scfg_spark.get("app_name", "framework_mlops_v2"))
+    if cluster:
+        _yarn_imprimir(previas=True)
     if cluster:
         # Lanzado con el spark-submit del cluster: master/conf/metastore vienen de
         # alli (--master yarn, spark-defaults, hive-site.xml). NO se pisa el master:
@@ -3704,6 +3767,7 @@ def main():
     # Donde quedo REALMENTE la sesion (para verificar que se registro en YARN).
     _sc = spark.sparkContext
     print("[spark] master=%s | applicationId=%s" % (_sc.master, _sc.applicationId))
+    _yarn_imprimir(_sc)
     _log_conf_efectiva(spark, cluster, not _bs.es_demo(args.config, args.settings, args.demo))
     if cluster and not str(_sc.master).startswith("yarn") and not os.environ.get("BNX_MASTER"):
         print("[spark] AVISO: modo CLUSTER pero la sesion NO esta en YARN (master=%s). "
@@ -3874,6 +3938,7 @@ def main():
                 print("  ERROR:", type(e).__name__, "-", str(e)[:160])
                 fail += 1
 
+    _yarn_imprimir(spark.sparkContext)
     _imprimir_tiempos(spark)
     print("\\n" + "=" * 64)
     print("RESULTADO: %d fuente(s) OK, %d con error." % (ok, fail))
@@ -4060,6 +4125,20 @@ Al arrancar, `run.sh` imprime `[spark-conf]` con lo que va a pedir a YARN y `mai
 Nunca se pisa el `--master` (usa `BNX_MASTER=...` si necesitas otro) ni se quitan `lz4` ni el tmp propio.
 Aviso: `spark.driver.memory` del banco puede ser grande (p.ej. 24g); el edge node debe tener esa RAM libre
 o baja la memoria con `BNX_DRIVER_MEMORY`.
+
+### Encontrar la corrida en el portal de Hadoop (nombre, cola y tags)
+En YARN la app se llama por defecto `MLOps_<modelo>_<job>_<cohort>_<env>` (sanitizada, máx. 100 caracteres) y lleva los
+tags `bnx,mlops,<modelo>,<job>,<cohort>,<env>`. Los mini jobs auxiliares (probe de executors) agregan `_probe` al nombre
+y el tag `probe`. Cambios (prioridad de mayor a menor):
+- Nombre: `BNX_APP_NAME='MLOps_{modelo}_{job}_{cohort}'` (o `--app-name`; admite `{modelo} {job} {cohort} {env}`) >
+  `spark.app.name` del `spark.json`/cfg del banco, si lo trae > el nombre por defecto.
+- Cola: `BNX_YARN_QUEUE=<cola>` (o `--yarn-queue`) > `spark.json` del banco (`spark_queue_uat` con `--env uat`) > la del usuario.
+  `run.sh` imprime `cola=... (origen)`.
+- Tags extra: `BNX_YARN_TAGS=a,b` (se suman a los de arriba y a los del banco).
+Al arrancar y al terminar cada job se imprimen `[yarn] nombre de la app`, `tags`, `applicationId`, la UI del driver y la
+URL del ResourceManager (`.../cluster/app/<applicationId>`). Portal: Applications > All applications > buscador con el
+nombre o un tag. Consola: `yarn application -list -appStates ALL -appTags mlops`.
+Con `--cadena`, si todos los jobs comparten la sesión de Spark, la app lleva el nombre/tags del primer job.
 
 ### Un solo nodo (sin YARN): `local[*]`
 Con datos reales (`--config` o `--settings`) y sin cluster, la sesión usa **todos los núcleos** del nodo

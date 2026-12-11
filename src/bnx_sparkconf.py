@@ -18,7 +18,13 @@ Que hace
          'spark_config'; el de un modelo con BNX_SPARK_MODELO; y la cola
          'spark_queue_uat' si --env uat (igual que toolbox/settings.py)
       4. BNX_DRIVER_MEMORY (solo spark.driver.memory)
-      5. BNX_SPARK_CONF="k=v;k2=v2" (lo ultimo que dice el usuario)
+      5. BNX_YARN_QUEUE / --yarn-queue (solo spark.yarn.queue; gana sobre spark.json)
+      6. BNX_SPARK_CONF="k=v;k2=v2" (lo ultimo que dice el usuario)
+  * Nombre / cola / tags de la app en YARN (para encontrarla en el portal de Hadoop):
+      nombre: BNX_APP_NAME o --app-name  >  spark.app.name del spark.json/cfg del banco  >  defecto
+              MLOps_<modelo>_<job>_<cohort>_<env>   (BNX_APP_NAME admite {modelo} {job} {cohort} {env})
+      cola:   BNX_YARN_QUEUE o --yarn-queue  >  spark.json  >  la del usuario
+      tags:   spark.yarn.tags = bnx,mlops,<modelo>,<job>,<cohort>,<env> (+ BNX_YARN_TAGS)
   * local: solo calcula spark.driver.memory (en local[*] la JVM ya esta corriendo
     cuando Python crea la sesion, asi que la memoria hay que pasarla al lanzar).
   * Tambien: deteccion demo/real, deteccion de Python en workers y tabla de tiempos.
@@ -163,8 +169,9 @@ def parse_extra(texto):
     return out
 
 
-def conf_cluster(settings_dir=None, env_banco=None, cfg=None, modelo=None, environ=None):
-    """Conf de lanzamiento para YARN -> (dict, {clave: origen})."""
+def conf_cluster(settings_dir=None, env_banco=None, cfg=None, modelo=None, environ=None, meta=None):
+    """Conf de lanzamiento para YARN -> (dict, {clave: origen}). `meta` (modelo/job/cohort/env) activa
+    spark.yarn.tags."""
     environ = os.environ if environ is None else environ
     conf, origen = {}, {}
 
@@ -185,8 +192,169 @@ def conf_cluster(settings_dir=None, env_banco=None, cfg=None, modelo=None, envir
         aplicar(sj, "spark.json")
     if environ.get("BNX_DRIVER_MEMORY"):
         aplicar({"spark.driver.memory": environ["BNX_DRIVER_MEMORY"]}, "BNX_DRIVER_MEMORY")
+    q, q_origen = cola_override(environ)
+    if q:
+        aplicar({"spark.yarn.queue": q}, q_origen)
+    if meta is not None:
+        previos = conf.get("spark.yarn.tags")
+        aplicar({"spark.yarn.tags": tags_yarn(meta, environ, previos)}, "bnx" if not previos else "spark.json+bnx")
     aplicar(parse_extra(environ.get("BNX_SPARK_CONF")), "BNX_SPARK_CONF")
     return conf, origen
+# ---------------------------------------------------------------------------
+# Nombre, cola y tags de la app en YARN (para encontrarla en el portal de Hadoop)
+# ---------------------------------------------------------------------------
+MAX_NOMBRE_APP = 100
+_RX_NO_NOMBRE = re.compile(r"[^A-Za-z0-9_.-]+")
+_RX_NO_TAG = re.compile(r"[^a-z0-9_.-]+")
+def sanitizar(txt, maxlen=40):
+    """Texto seguro para el nombre de la app: [A-Za-z0-9_.-], sin guiones bajos repetidos."""
+    t = _RX_NO_NOMBRE.sub("_", str(txt or "").strip())
+    t = re.sub(r"_+", "_", t).strip("_")
+    return t[:maxlen].strip("_")
+def sanitizar_tag(txt, maxlen=60):
+    t = _RX_NO_TAG.sub("_", str(txt or "").strip().lower())
+    return re.sub(r"_+", "_", t).strip("_")[:maxlen].strip("_")
+def meta_desde_env(environ=None):
+    """modelo/job/cohort/env de la corrida: BNX_META_* (main.py/run.sh los fijan)."""
+    environ = os.environ if environ is None else environ
+    return dict((k, environ.get("BNX_META_" + k.upper(), "") or "") for k in ("modelo", "job", "cohort", "env"))
+def meta_desde_args(resto, environ=None):
+    """Mismo diccionario, a partir de los argumentos de run.sh (--cadena=modelo, --source=job, --env, --cohort)."""
+    p = argparse.ArgumentParser(add_help=False)
+    for f in ("--cadena", "--source", "--env", "--cohort"):
+        p.add_argument(f)
+    a, _ = p.parse_known_args(resto)
+    m = meta_desde_env(environ)
+    for k, v in (("modelo", a.cadena), ("job", a.source), ("cohort", a.cohort), ("env", a.env)):
+        if v:
+            m[k] = os.path.splitext(os.path.basename(v.replace("\\", "/")))[0] if k == "job" else v
+    return m
+class _Parcial(dict):
+    def __missing__(self, k):
+        return ""
+def nombre_app(meta, environ=None, bank_conf=None, sufijo=""):
+    """Nombre de la app en YARN -> (nombre, origen).
+    Prioridad: BNX_APP_NAME (o --app-name) > spark.app.name del banco (spark.json/cfg) > defecto
+    MLOps_<modelo>_<job>_<cohort>_<env>. `sufijo` (p.ej. 'probe') se agrega al final en todos los casos."""
+    environ = os.environ if environ is None else environ
+    meta = dict(meta or {})
+    plantilla = (environ.get("BNX_APP_NAME") or "").strip()
+    if plantilla:
+        try:
+            base = plantilla.format_map(_Parcial((k, sanitizar(v)) for k, v in meta.items()))
+        except (ValueError, IndexError, KeyError, AttributeError):
+            base = plantilla
+        origen = environ.get("BNX_APP_NAME_ORIGEN") or "BNX_APP_NAME"
+    elif bank_conf and str(bank_conf.get("spark.app.name") or "").strip():
+        base, origen = str(bank_conf["spark.app.name"]).strip(), "spark.json del banco"
+    else:
+        base = "_".join(["MLOps"] + [sanitizar(meta.get(k)) for k in ("modelo", "job", "cohort", "env")])
+        origen = "defecto"
+    suf = ("_" + sanitizar(sufijo, 20)) if sufijo else ""
+    base = sanitizar(base, MAX_NOMBRE_APP - len(suf)) or "MLOps"
+    return base + suf, origen
+def tags_yarn(meta, environ=None, previos=None, extra_tags=()):
+    """spark.yarn.tags: bnx,mlops,<modelo>,<job>,<cohort>,<env> (+ BNX_YARN_TAGS y los que ya traia el banco)."""
+    environ = os.environ if environ is None else environ
+    crudos = ["bnx", "mlops"] + [(meta or {}).get(k) for k in ("modelo", "job", "cohort", "env")]
+    crudos += list(extra_tags) + re.split(r"[,;\s]+", environ.get("BNX_YARN_TAGS") or "")
+    crudos += re.split(r"[,;\s]+", previos or "")
+    out = []
+    for t in crudos:
+        t = sanitizar_tag(t)
+        if t and t not in out:
+            out.append(t)
+    return ",".join(out)
+def cola_override(environ=None):
+    """(cola, origen) si el usuario fijo BNX_YARN_QUEUE o --yarn-queue; (None, None) si no."""
+    environ = os.environ if environ is None else environ
+    q = (environ.get("BNX_YARN_QUEUE") or "").strip()
+    return (q, environ.get("BNX_YARN_QUEUE_ORIGEN") or "BNX_YARN_QUEUE") if q else (None, None)
+def aplicar_a_builder(b, environ=None, sufijo="", meta=None):
+    """Impone en un SparkSession.Builder el nombre (solo si el usuario lo fijo, o para un auxiliar con sufijo),
+    la cola (solo si el usuario la fijo) y los tags. Va DESPUES del codigo del banco: builder.config pisa --conf."""
+    environ = os.environ if environ is None else environ
+    meta = meta_desde_env(environ) if meta is None else meta
+    if sufijo or (environ.get("BNX_APP_NAME") or "").strip():
+        b = b.appName(nombre_app(meta, environ, None, sufijo)[0])
+    q, _ = cola_override(environ)
+    if q:
+        b = b.config("spark.yarn.queue", q)
+    previos = (getattr(b, "_options", None) or {}).get("spark.yarn.tags")
+    return b.config("spark.yarn.tags", tags_yarn(meta, environ, previos, [sufijo] if sufijo else ()))
+def instalar_builder(environ=None):
+    """Cada SparkSession.builder...getOrCreate() de este proceso (incluido el del Kernel del banco, que no se
+    toca) pasa antes por aplicar_a_builder. Idempotente. Devuelve True si instalo algo."""
+    from pyspark.sql import SparkSession
+    B = SparkSession.Builder
+    if getattr(B.getOrCreate, "_bnx_yarn", False):
+        return False
+    orig = B.getOrCreate
+    def getOrCreate(self):
+        try:
+            aplicar_a_builder(self, environ)
+        except Exception as e:
+            print("[yarn] aviso: no se pudo aplicar nombre/cola/tags (%s: %s)" % (type(e).__name__, str(e)[:100]))
+        return orig(self)
+    getOrCreate._bnx_yarn = True
+    B.getOrCreate = getOrCreate
+    return True
+def url_resourcemanager(conf, hadoop_get, app_id):
+    """URL de la app en el ResourceManager. conf: dict de spark conf; hadoop_get(k)->valor|None (yarn-site).
+    Primero la que Spark ya calculo (PROXY_URI_BASES), luego yarn-site (https si yarn.http.policy=HTTPS_ONLY)."""
+    for k, v in conf.items():
+        if str(k).endswith("PROXY_URI_BASES") and v:
+            base = str(v).split(",")[0].rstrip("/")
+            return base.replace("/proxy/", "/cluster/app/") if "/proxy/" in base else "%s/cluster/app/%s" % (base, app_id)
+    https = (hadoop_get("yarn.http.policy") or "").upper() == "HTTPS_ONLY"
+    clave = "yarn.resourcemanager.webapp.https.address" if https else "yarn.resourcemanager.webapp.address"
+    rm_ids = [x.strip() for x in (hadoop_get("yarn.resourcemanager.ha.rm-ids") or "").split(",") if x.strip()]
+    addr = hadoop_get(clave) or (hadoop_get("%s.%s" % (clave, rm_ids[0])) if rm_ids else None)
+    if not addr or addr.startswith("0.0.0.0"):
+        host = hadoop_get("yarn.resourcemanager.hostname") or (
+            hadoop_get("yarn.resourcemanager.hostname.%s" % rm_ids[0]) if rm_ids else None)
+        if not host:
+            return None
+        addr = "%s:%s" % (host, "8090" if https else "8088")
+    return "%s://%s/cluster/app/%s" % ("https" if https else "http", addr, app_id)
+LISTA_FILTROS = ("[yarn] buscar en el portal de Hadoop (ResourceManager): Applications > All applications > "
+                 "caja Search con el nombre o un tag; por consola: yarn application -list -appStates ALL "
+                 "-appTags mlops   (o:  yarn application -list -appStates ALL | grep <nombre>)")
+def lineas_previas(meta, environ=None, bank_conf=None):
+    """Lineas de arranque (antes de crear la sesion): nombre, tags y como buscarlos."""
+    environ = os.environ if environ is None else environ
+    n, o = nombre_app(meta, environ, bank_conf)
+    out = ["[yarn] nombre de la app: %s (%s)" % (n, o), "[yarn] tags: %s" % tags_yarn(meta, environ)]
+    q, qo = cola_override(environ)
+    if q:
+        out.append("[yarn] cola pedida: %s (%s; gana sobre spark.json)" % (q, qo))
+    return out + [LISTA_FILTROS]
+def lineas_app(sc, environ=None):
+    """Lineas con lo que la sesion ya tiene: nombre, applicationId, cola, tags, UI del driver y URL del RM."""
+    environ = os.environ if environ is None else environ
+    try:
+        conf = dict(sc.getConf().getAll())
+    except Exception:
+        conf = {}
+    app_id = getattr(sc, "applicationId", None)
+    out = ["[yarn] app: %s | applicationId=%s | cola=%s | tags=%s" % (
+        getattr(sc, "appName", "?"), app_id, conf.get("spark.yarn.queue", "(defecto del usuario)"),
+        conf.get("spark.yarn.tags", "(sin tags)"))]
+    try:
+        ui = sc.uiWebUrl
+    except Exception:
+        ui = None
+    if ui:
+        out.append("[yarn] UI del job (driver): %s" % ui)
+    if str(getattr(sc, "master", "")).startswith("yarn") and app_id:
+        try:
+            hc = sc._jsc.hadoopConfiguration()
+            get = lambda k: hc.get(k)
+        except Exception:
+            get = lambda k: None
+        url = url_resourcemanager(conf, get, app_id)
+        out.append("[yarn] ResourceManager: %s" % (url or "(no se pudo deducir la URL del RM; busca %s en el portal)" % app_id))
+    return out
 
 
 def nucleos(master=None):
@@ -441,7 +609,8 @@ def ejecutar_probe(salida, mods, minor_venv):
     res = {"minor_venv": minor_venv, "mods_pedidos": list(mods), "ts": __import__("time").time()}
     try:
         from pyspark.sql import SparkSession
-        spark = SparkSession.builder.appName("bnx_probe_executors").getOrCreate()
+        spark = aplicar_a_builder(SparkSession.builder.appName("bnx_probe_executors"), sufijo="probe").getOrCreate()
+        print("[probe] " + "; ".join(lineas_app(spark.sparkContext)[:1]))
         mods_l = list(mods)
         def _w(_):
             import sys, importlib, socket
@@ -589,8 +758,8 @@ def main(argv=None):
                                   "--workers-nativos"):
         return _cli_deps(_av)
     ap = argparse.ArgumentParser(description="Conf de Spark para run.sh")
-    ap.add_argument("--modo", choices=("cluster", "local"), required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--modo", choices=("cluster", "local", "meta"), required=True)
+    ap.add_argument("--out", default="")
     ap.add_argument("resto", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     resto = [x for x in a.resto if x != "--"] if a.resto and a.resto[0] == "--" else a.resto
@@ -599,7 +768,25 @@ def main(argv=None):
     p.add_argument("--settings")
     p.add_argument("--env")
     p.add_argument("--demo", action="store_true")
+    p.add_argument("--app-name", dest="app_name")
+    p.add_argument("--yarn-queue", dest="yarn_queue")
     args, _ = p.parse_known_args(resto)
+    environ = dict(os.environ)       # los flags mandan sobre las variables de entorno
+    if args.app_name:
+        environ.update(BNX_APP_NAME=args.app_name, BNX_APP_NAME_ORIGEN="--app-name")
+    if args.yarn_queue:
+        environ.update(BNX_YARN_QUEUE=args.yarn_queue, BNX_YARN_QUEUE_ORIGEN="--yarn-queue")
+    meta = meta_desde_args(resto, environ)
+    if a.modo == "meta":     # run.sh: `eval` de esto deja modelo/job/cohort/env y los flags en el entorno (probe, main.py)
+        import shlex
+        for k, v in sorted(meta.items()):
+            print("export BNX_META_%s=%s" % (k.upper(), shlex.quote(v)))
+        for k in ("BNX_APP_NAME", "BNX_APP_NAME_ORIGEN", "BNX_YARN_QUEUE", "BNX_YARN_QUEUE_ORIGEN"):
+            if k in environ and environ[k] != os.environ.get(k):
+                print("export %s=%s" % (k, shlex.quote(environ[k])))
+        return 0
+    if not a.out:
+        ap.error("--out es obligatorio")
     demo = es_demo(args.config, args.settings, args.demo)
     cfg = _leer_json(args.config) if args.config else None
     if a.modo == "cluster":
@@ -608,11 +795,16 @@ def main(argv=None):
         if sdir and not os.path.isdir(sdir):
             print("[spark-conf] AVISO: la carpeta de settings '%s' (%s) no existe" % (sdir, motivo))
             sdir = None
-        conf, origen = conf_cluster(sdir, args.env, cfg, os.environ.get("BNX_SPARK_MODELO") or None)
+        conf, origen = conf_cluster(sdir, args.env, cfg, os.environ.get("BNX_SPARK_MODELO") or None,
+                                    environ=environ, meta=meta)
         escribir_properties(conf, a.out)
         print("[spark-conf] YARN: %d clave(s) de lanzamiento -> %s (un --conf por clave)" % (len(conf), a.out))
         for l in resumen_conf(conf, origen):
             print("[spark-conf]   " + l)
+        bank_conf = dict((k, v) for k, v in (leer_spark_json(sdir, args.env)[0] if sdir else {}).items())
+        bank_conf.update((cfg or {}).get("spark", {}).get("conf") or {} if isinstance((cfg or {}).get("spark"), dict) else {})
+        for l in lineas_previas(meta, environ, bank_conf):
+            print("[spark-conf] " + l)
         cuenta = {}
         for k in conf:
             cuenta[origen.get(k, "?")] = cuenta.get(origen.get(k, "?"), 0) + 1

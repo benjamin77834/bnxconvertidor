@@ -75,7 +75,18 @@ export default function GuiaYarnPanel({ t, fuentes }) {
           <Cmd t={t} texto="BNX_DEPS_HDFS=hdfs:///user/<usuario>/bnx/deps bash run.sh --limpiar-deps-hdfs" />
           <p style={p}>Borra los <code>bnxdeps_*.tgz</code> que no son del entorno actual. Pide confirmación en terminal; sin terminal solo lista (<code>BNX_LIMPIAR_SI=1</code> confirma).</p>
 
-          <div style={h}>6. Qué mandar si falla</div>
+          <div style={h}>6. Encontrar tu corrida en el portal de Hadoop</div>
+          <p style={p}>En YARN la app se llama <code>MLOps_&lt;modelo&gt;_&lt;job&gt;_&lt;cohort&gt;_&lt;env&gt;</code> y lleva los tags <code>bnx, mlops, &lt;modelo&gt;, &lt;job&gt;, &lt;cohort&gt;, &lt;env&gt;</code>. Los mini jobs de verificación (probe de executors) llevan el sufijo <code>_probe</code>: no son el job real. Al arrancar y al terminar cada job, el paquete imprime las líneas <code>[yarn]</code> con el nombre, el <code>applicationId</code> y la URL del ResourceManager.</p>
+          <ul style={{ ...p, paddingLeft: 18 }}>
+            <li><b>Portal (ResourceManager):</b> menú <code>Applications</code> &gt; <code>All applications</code> (no «Running»: una corrida terminada solo sale ahí) &gt; caja <code>Search</code>: escribe el nombre, el modelo, el <code>applicationId</code> o un tag. La columna <code>Queue</code> muestra la cola.</li>
+            <li><b>Consola:</b> filtra por tag o por nombre.</li>
+          </ul>
+          <Cmd t={t} texto="yarn application -list -appStates ALL -appTags mlops" />
+          <Cmd t={t} texto="yarn application -list -appStates ALL | grep <modelo>" />
+          <p style={p}>Para cambiar el nombre o la cola sin tocar el <code>spark.json</code> del banco (la variable o el flag ganan sobre el <code>spark.json</code>; <code>run.sh</code> imprime <code>cola=... (origen)</code>). El nombre admite <code>{'{modelo} {job} {cohort} {env}'}</code>:</p>
+          <Cmd t={t} texto="BNX_APP_NAME='MLOps_{modelo}_{job}_{cohort}' BNX_YARN_QUEUE=<cola> BNX_SPARK=cluster bash run.sh --cadena <modelo> --settings <ruta>/bin/settings --env prod --cohort <AAAAMM> --fid <fid>" />
+          <p style={p}>Equivalentes: <code>--app-name</code> y <code>--yarn-queue</code>. Tags extra: <code>BNX_YARN_TAGS=a,b</code>. Si el <code>spark.json</code> del banco trae <code>spark.app.name</code>, se respeta salvo que fijes <code>BNX_APP_NAME</code>.</p>
+          <div style={h}>7. Qué mandar si falla</div>
           <ul style={{ ...p, paddingLeft: 18 }}>
             <li>La salida completa del paso 2.</li>
             <li>El log completo de la corrida de <code>run.sh</code>.</li>
