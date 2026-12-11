@@ -303,7 +303,8 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
         # Estado/log incremental de una ejecucion del orquestador (?run=ID&offset=N)
         # y estado del entorno del Orquestador (ZIP offline).
         if path in ("/orquestador/estado", "/api/orquestador/estado",
-                    "/orquestador/entorno/estado", "/api/orquestador/entorno/estado"):
+                    "/orquestador/entorno/estado", "/api/orquestador/entorno/estado",
+                    "/orquestador/datagen_descargar", "/api/orquestador/datagen_descargar"):
             self._orquestador_seguro(path)
             return
 
@@ -3933,6 +3934,42 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
             if host not in ("localhost", "127.0.0.1", "::1"):
                 return f"origen no permitido para ejecutar: {origin}"
         return None
+    def _orq_datagen(self, action, data, root, orq_re):
+        """Datos sinteticos con tipos (src/datagen_jobs.py): escribe en output/datagen, solo local."""
+        bloqueo = self._orq_local_only()
+        if bloqueo:
+            self._json_response(403, {"ok": False, "error": bloqueo})
+            return
+        from src import datagen_jobs as _dj
+        if action == "datagen_descargar":
+            try:
+                ruta = _dj.archivo(root, data.get("job"), data.get("archivo"))
+            except _dj.ErrorJob as e:
+                self._json_response(e.status, {"ok": False, "error": str(e)})
+                return
+            self.send_response(200)
+            self._cors_headers()
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % os.path.basename(ruta))
+            self.send_header("Content-Length", str(os.path.getsize(ruta)))
+            self.end_headers()
+            with open(ruta, "rb") as fh:
+                while True:
+                    bloque = fh.read(1 << 20)
+                    if not bloque:
+                        break
+                    self.wfile.write(bloque)
+            return
+        plan = None
+        if data.get("file"):
+            fp = self._orq_safe(data.get("file"), "output", orq_re)
+            if not fp or not os.path.isfile(fp):
+                self._json_response(400, {"ok": False, "error": "plan invalido (debe ser output/**/orquestacion_*.json)"})
+                return
+            with open(fp, "r", encoding="utf-8") as f:
+                plan = json.load(f)
+        status, resp = _dj.atender(action, data, plan, root)
+        self._json_response(status, resp)
 
     def _proyecto_importar_seguro(self):
         try:
@@ -4477,6 +4514,9 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
                 self._json_response(400, {"ok": False, "error": str(e)})
             return
 
+        if action.startswith("datagen_"):
+            self._orq_datagen(action, data, root, orq_re)
+            return
         if action in ("datos_estado", "datos_analizar", "datos_importar"):
             # Datos de entrada PROPIOS (src/datos_propios.py): estado por entrada externa,
             # validacion contra lo que espera el job e importacion a <base>/raw/<nombre>.

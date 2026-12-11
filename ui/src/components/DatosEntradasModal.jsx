@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { ORQUESTADOR_URL } from '../config'
+import DatagenTiposPanel from './DatagenTiposPanel'
 
 const ESTADO = {
   falta: { label: 'falta', color: '#ef4444' },
@@ -18,6 +19,7 @@ export default function DatosEntradasModal({ t, btn, post, file, base, onClose, 
   const [busy, setBusy] = useState(false)
   const [filas, setFilas] = useState(20)
   const [seed, setSeed] = useState(42)
+  const [tipado, setTipado] = useState(null)   // entrada con el panel "Generar con tipos"
   const [abierta, setAbierta] = useState(null)   // ruta de la entrada con el panel "Usar mis datos"
   const [modo, setModo] = useState('subir')
   const [ruta, setRuta] = useState('')
@@ -38,10 +40,10 @@ export default function DatosEntradasModal({ t, btn, post, file, base, onClose, 
   }, [file, base])   // eslint-disable-line
   useEffect(() => { cargar() }, [cargar])
   useEffect(() => {
-    const k = (e) => { if (e.key === 'Escape' && !busy) onClose() }
+    const k = (e) => { if (e.key === 'Escape' && !busy && !tipado) onClose() }
     window.addEventListener('keydown', k)
     return () => window.removeEventListener('keydown', k)
-  }, [busy, onClose])
+  }, [busy, tipado, onClose])
 
   const reset = () => { setAn(null); setFuente(null); setMapeo({}); setCabecera('auto'); setAceptar(false); setArchivo(null); setTexto(''); setRuta('') }
   const abrir = (e) => { setAbierta(abierta === e.ruta ? null : e.ruta); reset(); setMsg('') }
@@ -130,7 +132,7 @@ export default function DatosEntradasModal({ t, btn, post, file, base, onClose, 
   return (
     <div role="dialog" aria-modal="true" aria-labelledby="datos-t"
       style={{ position: 'fixed', inset: 0, background: '#000a', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 60 }}>
-      <div style={{ width: 'min(1000px, 96vw)', maxHeight: '92vh', overflow: 'auto', background: t.bg || '#0a1628', color: t.text,
+      <div style={{ width: 'min(1000px, 96vw)', maxHeight: '92vh', minHeight: 0, overflow: 'auto', background: t.bg || '#0a1628', color: t.text,
         border: `1px solid ${t.border}`, borderRadius: 10, padding: 14, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <h3 id="datos-t" style={{ margin: 0, fontSize: 15 }}>🧪 Datos de entrada del plan</h3>
@@ -158,6 +160,7 @@ export default function DatosEntradasModal({ t, btn, post, file, base, onClose, 
               <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
                 <button style={btn(false)} disabled={busy} onClick={() => sintetico(e)}>
                   {e.estado === 'falta' ? 'Generar sintético' : 'Regenerar sintético'}</button>
+                <button style={btn(false)} disabled={busy} onClick={() => setTipado(e)}>🧬 Generar con tipos…</button>
                 <button style={btn(abierta === e.ruta)} disabled={busy} onClick={() => abrir(e)}>📂 Usar mis datos</button>
                 {e.estado !== 'falta' && <button style={btn(false)} onClick={() => abrirVisor('raw', e.nombre, info.base_path)}>🔍 Ver</button>}
               </span>
@@ -229,6 +232,7 @@ export default function DatosEntradasModal({ t, btn, post, file, base, onClose, 
               </div>)}
           </div>))}
       </div>
+      {tipado && <DatagenTiposPanel t={t} btn={btn} post={post} file={file} entrada={tipado} onClose={() => setTipado(null)} />}
     </div>
   )
 }
