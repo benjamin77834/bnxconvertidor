@@ -3887,6 +3887,10 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
         try:
             from src import monitor as _mon
             action = path.rstrip("/").rsplit("/", 1)[-1]
+            body = b""
+            if self.command != "GET":
+                n = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(n) if n else b""  # leer antes de responder 403: evita reset de conexion
             err = self._orq_local_only()
             if err:
                 self._json_response(403, {"ok": False, "error": err})
@@ -3895,8 +3899,6 @@ class BNXHandler(http.server.SimpleHTTPRequestHandler):
                 q = urlparse(self.path).query
                 data = {k: v[0] for k, v in parse_qs(q).items()}
             else:
-                n = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(n) if n else b""
                 try:
                     data = json.loads(body.decode("utf-8", errors="replace")) if body else {}
                 except (json.JSONDecodeError, UnicodeDecodeError):
